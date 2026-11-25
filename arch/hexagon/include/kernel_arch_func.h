@@ -26,6 +26,8 @@ extern void z_hexagon_stack_protect_user_enter(struct k_thread *thread);
 #endif
 #endif
 
+void z_hexagon_boot_tls_init(char *stack_bottom);
+
 static ALWAYS_INLINE uint32_t *z_hexagon_curr_nested(void)
 {
 	struct z_hexagon_gp_block *block;
