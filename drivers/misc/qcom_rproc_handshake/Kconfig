@@ -1,0 +1,34 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+config QCOM_RPROC_HANDSHAKE
+	bool "Qualcomm remoteproc boot handshake"
+	default y
+	depends on DT_HAS_QCOM_RPROC_HANDSHAKE_ENABLED
+	depends on QCOM_SMP2P
+	help
+	  Tell the host that started this processor that it has booted, and
+	  acknowledge the host's stop requests, over SMP2P. A host usually
+	  gives up and shuts the processor down if no ready arrives in time.
+
+if QCOM_RPROC_HANDSHAKE
+
+config QCOM_RPROC_HANDSHAKE_INIT_PRIORITY
+	int "Boot handshake init priority"
+	default 99
+	help
+	  Ready is reported at this point of POST_KERNEL init.
+
+config QCOM_RPROC_HANDSHAKE_SETTLE_MS
+	int "Time for the host to see the cleared state"
+	default 50
+	help
+	  At boot all state bits are cleared before ready is set. This is
+	  how long to wait in between, so the host notices that ready went
+	  from 0 to 1 even if an earlier boot had left it set.
+
+module = QCOM_RPROC_HANDSHAKE
+module-str = qcom_rproc_handshake
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # QCOM_RPROC_HANDSHAKE

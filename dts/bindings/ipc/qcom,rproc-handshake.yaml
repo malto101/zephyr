@@ -1,0 +1,22 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Boot handshake with the host that loads and starts this processor, over
+  SMP2P. We report ready, handover and stop acknowledgment in our state
+  entry. The host asks us to stop through its request entry.
+
+compatible: "qcom,rproc-handshake"
+
+include: base.yaml
+
+properties:
+  qcom,state:
+    type: phandle
+    required: true
+    description: Outbound SMP2P entry with our state, read by the host.
+
+  qcom,request:
+    type: phandle
+    required: true
+    description: Inbound SMP2P entry with the requests of the host.
