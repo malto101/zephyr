@@ -3581,14 +3581,17 @@ Hexagon arch:
     - dts/bindings/*/qcom*hexagon*
     - dts/bindings/interrupt-controller/qcom,hvm-pic.yaml
     - dts/bindings/timer/qcom,hvm-timer.yaml
+    - dts/hexagon/hvm.dtsi
+    - dts/hexagon/qemu/
     - arch/hexagon/
     - cmake/compiler/clang/target_hexagon.cmake
     - cmake/toolchain/hexagon/
     - doc/develop/toolchains/hexagon_llvm.rst
     - drivers/*/hexagon_*.c
-    - drivers/*/hexagon_*.h
     - soc/qemu/hexagon/
+    - soc/common/hexagon-hvm/
     - include/zephyr/arch/hexagon/
+    - include/zephyr/dt-bindings/interrupt-controller/qcom-hvm-pic.h
     - boards/qemu/hexagon/
 
 IPC:

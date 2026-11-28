@@ -1,0 +1,18 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+config HEXAGON_HVM
+	bool
+	depends on HEXAGON
+	help
+	  Selected by SoCs where Zephyr runs as a guest of the Hexagon
+	  Virtual Machine (HVM). It pulls in the code those SoCs share.
+
+config HEXAGON_HVM_MERGED_IMAGE
+	bool "Merge HVM and Zephyr into one ELF"
+	depends on HEXAGON_HVM
+	help
+	  Write zephyr/zephyr_hvm.elf with the segments of HVM and of
+	  Zephyr, entering HVM. This is for hosts that load the DSP from
+	  a single image. Point the HEXAGON_H2_LOADLINUX build variable
+	  at an HVM loadlinux linked for this DSP.

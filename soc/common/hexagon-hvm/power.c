@@ -6,7 +6,10 @@
 
 /**
  * @file
- * @brief Hexagon power management
+ * @brief Power management for HVM guests
+ *
+ * HVM owns the real low-power states. A guest can only wait for an
+ * interrupt or give its time slice away.
  */
 
 #include <zephyr/kernel.h>
@@ -47,14 +50,8 @@ void pm_state_exit_post_ops(enum pm_state state __maybe_unused,
 			    uint8_t substate_id __maybe_unused)
 {
 	/*
-	 * Re-enable guest interrupts unconditionally.  PM_STATE_SUSPEND_TO_IDLE
-	 * and PM_STATE_STANDBY both call arch_irq_unlock() before returning from
-	 * pm_state_set(), so IE is already re-enabled on those paths.
-	 * PM_STATE_RUNTIME_IDLE calls arch_cpu_idle() which enables IE via
-	 * vmsetie but does not restore a saved key, so IE is also enabled when
-	 * pm_state_set() returns.  The irq_unlock(0) here is the authoritative
-	 * re-enable that the Zephyr PM layer requires; irq_unlock(0) means
-	 * "enable IRQs" on Hexagon (key value 0 = interrupts enabled).
+	 * Every pm_state_set() path above returns with interrupts on, but the
+	 * PM core expects this hook to turn them on. A key of 0 means enabled.
 	 */
 	irq_unlock(0);
 }

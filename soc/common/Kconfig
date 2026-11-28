@@ -6,3 +6,5 @@ if RISCV_PRIVILEGED
 rsource "riscv-privileged/Kconfig"
 
 endif # RISCV_PRIVILEGED
+
+rsource "hexagon-hvm/Kconfig"
