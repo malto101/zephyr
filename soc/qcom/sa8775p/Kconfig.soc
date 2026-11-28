@@ -1,0 +1,14 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+config SOC_SA8775P
+	bool
+
+config SOC_SA8775P_CDSP0
+	bool
+	select SOC_SA8775P
+	help
+	  Compute DSP 0 of the SA8775P, a Hexagon v73.
+
+config SOC
+	default "sa8775p" if SOC_SA8775P
