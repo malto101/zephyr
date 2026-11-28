@@ -1,0 +1,62 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Qualcomm shared memory point-to-point (SMP2P) link to one other
+  processor. Each side writes its state into its own SMEM item and rings
+  the other side through a mailbox.
+
+  Each child node is one entry. Inbound entries are written by the other
+  processor and are marked with qcom,inbound.
+
+compatible: "qcom,smp2p"
+
+include: base.yaml
+
+properties:
+  qcom,tx-item:
+    type: int
+    required: true
+    description: SMEM item that holds our state.
+
+  qcom,rx-item:
+    type: int
+    required: true
+    description: SMEM item that holds the state of the other side.
+
+  qcom,local-host:
+    type: int
+    required: true
+    description: SMEM host ID of this processor.
+
+  qcom,remote-host:
+    type: int
+    required: true
+    description: SMEM host ID of the other processor.
+
+  mboxes:
+    required: true
+
+  mbox-names:
+    required: true
+    description: '"tx" to ring the other side, "rx" to be rung by it.'
+
+child-binding:
+  description: SMP2P entry
+
+  properties:
+    qcom,entry:
+      type: string
+      required: true
+      enum:
+        - "remote-state"
+        - "host-request"
+      description: |
+        Role of the entry. The driver maps it to the entry name that the
+        other side looks for.
+        - remote-state: state of the processor that was booted
+        - host-request: requests of the processor that booted it
+
+    qcom,inbound:
+      type: boolean
+      description: The entry is written by the other processor.

@@ -1,0 +1,26 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+config QCOM_SMP2P
+	bool "Qualcomm shared memory point-to-point (SMP2P)"
+	default y
+	depends on DT_HAS_QCOM_SMP2P_ENABLED
+	depends on QCOM_SMEM && MBOX
+	help
+	  Share named 32-bit state words with another processor through
+	  SMEM. A mailbox doorbell tells the other side when a word changes.
+
+if QCOM_SMP2P
+
+config QCOM_SMP2P_INIT_PRIORITY
+	int "SMP2P init priority"
+	default 51
+	help
+	  SMP2P must come up after SMEM, so this has to be higher than
+	  QCOM_SMEM_INIT_PRIORITY.
+
+module = QCOM_SMP2P
+module-str = qcom_smp2p
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # QCOM_SMP2P

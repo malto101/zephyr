@@ -1,0 +1,26 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+config QCOM_SMEM
+	bool "Qualcomm shared memory (SMEM)"
+	default y
+	depends on DT_HAS_QCOM_SMEM_ENABLED
+	depends on HWSPINLOCK
+	help
+	  Look up and allocate items in the SMEM partitions that this
+	  processor shares with the other processors of the SoC.
+
+if QCOM_SMEM
+
+config QCOM_SMEM_INIT_PRIORITY
+	int "SMEM init priority"
+	default 50
+	help
+	  SMEM must come up after the hwspinlock it uses and before the
+	  drivers that read SMEM items.
+
+module = QCOM_SMEM
+module-str = qcom_smem
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # QCOM_SMEM

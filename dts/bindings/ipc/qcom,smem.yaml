@@ -1,0 +1,23 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Qualcomm shared memory (SMEM), a DDR region shared by the processors of
+  the SoC. The table of contents sits in the last 4K of reg. hwlocks is
+  the lock that every processor takes before allocating an item.
+
+compatible: "qcom,smem"
+
+include: base.yaml
+
+properties:
+  reg:
+    required: true
+
+  hwlocks:
+    required: true
+
+  qcom,local-host:
+    type: int
+    required: true
+    description: SMEM host ID of this processor.
