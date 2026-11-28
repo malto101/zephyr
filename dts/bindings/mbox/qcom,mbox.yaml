@@ -1,0 +1,28 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Qualcomm inter-processor mailbox. It rings doorbells between processors
+  and carries no data.
+
+  reg is the register frame of this processor. The mailbox cell is
+  (client << 16) | signal.
+  For sending, client is the processor to ring. For receiving, it is the
+  processor that rings us.
+
+compatible: "qcom,mbox"
+
+include: [base.yaml, mailbox-controller.yaml]
+
+properties:
+  reg:
+    required: true
+
+  interrupts:
+    required: true
+
+  "#mbox-cells":
+    const: 1
+
+mbox-cells:
+  - channel

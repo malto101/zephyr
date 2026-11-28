@@ -1,0 +1,17 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+config MBOX_QCOM
+	bool "Qualcomm mailbox"
+	default y
+	depends on DT_HAS_QCOM_MBOX_ENABLED
+	help
+	  Qualcomm inter-processor mailbox. It only rings doorbells and
+	  carries no data.
+
+config MBOX_QCOM_RX_CHANNELS
+	int "Receive callbacks per mailbox instance"
+	default 4
+	depends on MBOX_QCOM
+	help
+	  How many channels a single mailbox instance can receive on.
