@@ -176,16 +176,7 @@ _hang:
 	jump #_hang
 
 #ifdef CONFIG_MMU
-#define HVM_KERNEL_BASE    DT_REG_ADDR(DT_NODELABEL(hvm_kernel))
-#define HVM_KERNEL_SIZE    DT_REG_SIZE(DT_NODELABEL(hvm_kernel))
-
-#define PHYS_ADDR_HI16(addr) (((addr) >> 16) & 0xFFFF)
-#define PHYS_ADDR_LO16(addr) ((addr) & 0xFFFF)
-#define PDE_OFFSET(addr)     (((addr) >> 22) * 4)
-
-#if (HVM_KERNEL_SIZE != 0x800000)
-#error "hvm_kernel devicetree node size must stay 8MB (two 4MB PDEs are hand-unrolled below)"
-#endif
+#define PDE_OFFSET(addr) (((addr) >> 22) * 4)
 
 SECTION_FUNC(TEXT, _setup_page_table)
 	allocframe(#8)
@@ -230,8 +221,7 @@ SECTION_FUNC(TEXT, _setup_page_table)
 	r2 = or(r2, #__HVM_PDE_S_4MB)
 
 	r1 = add(r1, r2)
-	r2.h = #0x0040
-	r2.l = #0x0000
+	r2 = ##HVM_BLOCK_SIZE
 
 	p0 = cmp.gt(r6, #0)
 	if (!p0) jump #_page_table_done
@@ -261,21 +251,21 @@ _page_table_done:
 	memw(r0+#0) = r1
 #endif
 
-	/* Map H2 kernel code and data. */
+	/* Map the HVM kernel image, guest mode only. */
 	r0 = add(r5, #PDE_OFFSET(HVM_KERNEL_BASE))
-	r1.h = #PHYS_ADDR_HI16(HVM_KERNEL_BASE)
-	r1.l = #PHYS_ADDR_LO16(HVM_KERNEL_BASE)
+	r1 = ##HVM_KERNEL_BASE
 	r2 = #(__HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_X)
 	r3 = #(__HEXAGON_C_WB_L2 << 6)
 	r2 = or(r2, r3)
 	r2 = or(r2, #__HVM_PDE_S_4MB)
 	r1 = add(r1, r2)
-	memw(r0+#0) = r1
-
-	r1.h = #PHYS_ADDR_HI16(HVM_KERNEL_BASE + 0x400000)
-	r1.l = #PHYS_ADDR_LO16(HVM_KERNEL_BASE + 0x400000)
-	r1 = add(r1, r2)
-	memw(r0+#4) = r1
+	r2 = ##HVM_BLOCK_SIZE
+	loop0(_hvm_kernel_loop, #(HVM_KERNEL_SIZE / HVM_BLOCK_SIZE))
+_hvm_kernel_loop:
+	{
+		memw(r0++#4) = r1
+		r1 = add(r1, r2)
+	} :endloop0
 
 	/* Use trap1 for vmnewmap -- handled by the hypervisor */
 	r0 = r5

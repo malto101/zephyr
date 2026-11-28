@@ -33,13 +33,13 @@
 #include <hexagon_mmu.h>
 
 BUILD_ASSERT(CONFIG_MMU_PAGE_SIZE == 0x1000U, "HVM page tables use 4KB pages");
-BUILD_ASSERT((CONFIG_KERNEL_VM_BASE % 0x400000U) == 0U,
+BUILD_ASSERT((CONFIG_KERNEL_VM_BASE % HVM_BLOCK_SIZE) == 0U,
 	     "CONFIG_KERNEL_VM_BASE must be 4MB-aligned");
-BUILD_ASSERT((CONFIG_HEXAGON_H2_KERNEL_BASE % 0x400000U) == 0U,
-	     "CONFIG_HEXAGON_H2_KERNEL_BASE must be 4MB-aligned");
-BUILD_ASSERT((CONFIG_HEXAGON_H2_KERNEL_SIZE % 0x400000U) == 0U &&
-	     CONFIG_HEXAGON_H2_KERNEL_SIZE > 0U,
-	     "CONFIG_HEXAGON_H2_KERNEL_SIZE must be a non-zero multiple of 4MB");
+BUILD_ASSERT(DT_NODE_EXISTS(DT_NODELABEL(hvm_kernel)),
+	     "the MMU needs the hvm_kernel reserved-memory node");
+BUILD_ASSERT((HVM_KERNEL_BASE % HVM_BLOCK_SIZE) == 0U &&
+	     (HVM_KERNEL_SIZE % HVM_BLOCK_SIZE) == 0U && HVM_KERNEL_SIZE > 0U,
+	     "hvm_kernel must be 4MB-aligned and a multiple of 4MB");
 
 uint32_t hexagon_kernel_l1[HEXAGON_MMU_PT_ENTRIES] __aligned(HEXAGON_MMU_PT_ALIGN);
 
@@ -101,9 +101,8 @@ static int hexagon_kernel_map_init(void)
 				 __HEXAGON_C_DEV);
 #endif
 
-	for (uintptr_t base = CONFIG_HEXAGON_H2_KERNEL_BASE;
-	     base < CONFIG_HEXAGON_H2_KERNEL_BASE + CONFIG_HEXAGON_H2_KERNEL_SIZE;
-	     base += 0x400000U) {
+	for (uintptr_t base = HVM_KERNEL_BASE; base < HVM_KERNEL_BASE + HVM_KERNEL_SIZE;
+	     base += HVM_BLOCK_SIZE) {
 		hexagon_kernel_map_block(base, __HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_X,
 					 __HEXAGON_C_WB_L2);
 	}
@@ -124,10 +123,9 @@ int hexagon_fixed_map_contains(uintptr_t va, size_t size)
 		{ ROUND_DOWN((uintptr_t)__text_region_start, CONFIG_MMU_PAGE_SIZE),
 		  ROUND_UP((uintptr_t)_image_ram_end, CONFIG_MMU_PAGE_SIZE) },
 #if DT_HAS_CHOSEN(zephyr_console)
-		{ HVM_CONSOLE_MAP_BASE, HVM_CONSOLE_MAP_BASE + 0x400000U },
+		{ HVM_CONSOLE_MAP_BASE, HVM_CONSOLE_MAP_BASE + HVM_BLOCK_SIZE },
 #endif
-		{ CONFIG_HEXAGON_H2_KERNEL_BASE,
-		  CONFIG_HEXAGON_H2_KERNEL_BASE + CONFIG_HEXAGON_H2_KERNEL_SIZE },
+		{ HVM_KERNEL_BASE, HVM_KERNEL_BASE + HVM_KERNEL_SIZE },
 	};
 	uintptr_t end = va + size;
 

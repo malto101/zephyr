@@ -18,9 +18,22 @@
 
 #include <zephyr/devicetree.h>
 
+/* HVM maps memory for the guest in blocks of 4MB */
+#define HVM_BLOCK_SIZE 0x400000
+
+/*
+ * HVM's own image, taken from the hvm_kernel reserved-memory node. Every
+ * page table has to keep it mapped for guest mode, or HVM faults on its
+ * own code.
+ */
+#if DT_NODE_EXISTS(DT_NODELABEL(hvm_kernel))
+#define HVM_KERNEL_BASE DT_REG_ADDR(DT_NODELABEL(hvm_kernel))
+#define HVM_KERNEL_SIZE DT_REG_SIZE(DT_NODELABEL(hvm_kernel))
+#endif
+
 #if DT_HAS_CHOSEN(zephyr_console)
 #define HVM_CONSOLE_BASE       DT_REG_ADDR(DT_CHOSEN(zephyr_console))
-#define HVM_CONSOLE_MAP_BASE   (HVM_CONSOLE_BASE & 0xffc00000)
+#define HVM_CONSOLE_MAP_BASE   (HVM_CONSOLE_BASE & ~(HVM_BLOCK_SIZE - 1))
 #define HVM_CONSOLE_PDE_OFFSET ((HVM_CONSOLE_BASE >> 22) << 2)
 #endif
 
