@@ -1,0 +1,17 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+CONFIG_COMPILER_RT_RTLIB=y
+CONFIG_BUILD_OUTPUT_BIN=y
+
+# The DSP has no UART, so the console goes to DDR
+CONFIG_CONSOLE=y
+CONFIG_RAM_CONSOLE=y
+CONFIG_PRINTK=y
+
+# HVM maps all of DDR as cached. Devices and SMEM need uncached pages.
+CONFIG_HEXAGON_MMU=y
+CONFIG_KERNEL_VM_SIZE=0x1000000
+
+CONFIG_EXCEPTION_DEBUG=y
+CONFIG_HW_STACK_PROTECTION=y
