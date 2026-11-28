@@ -1,0 +1,33 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Qualcomm hardware spinlocks.
+
+  To take a lock, a processor writes proc-id to the lock register and reads
+  it back. If it reads proc-id, it owns the lock. Writing 0 releases it.
+
+compatible: "qcom,hwspinlock"
+
+include:
+  - name: base.yaml
+  - name: hwspinlock-controller.yaml
+
+properties:
+  reg:
+    required: true
+
+  stride:
+    type: int
+    default: 0x1000
+    description: Distance in bytes between two lock registers.
+
+  proc-id:
+    type: int
+    required: true
+    description: |
+      Value this processor writes to take a lock. It is the SMEM host ID of
+      the processor plus one.
+
+hwlock-cells:
+  - id

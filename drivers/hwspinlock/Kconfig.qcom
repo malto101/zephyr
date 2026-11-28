@@ -1,0 +1,10 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+config HWSPINLOCK_QCOM
+	bool "Qualcomm hardware spinlock"
+	default y
+	depends on DT_HAS_QCOM_HWSPINLOCK_ENABLED
+	help
+	  Qualcomm hardware spinlocks, shared with the other processors of
+	  the SoC.
