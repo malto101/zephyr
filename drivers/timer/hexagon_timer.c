@@ -10,8 +10,12 @@
 #include <zephyr/sys/clock.h>
 #include <zephyr/irq.h>
 #include <zephyr/init.h>
-#include "hexagon_timer.h"
 #include <hexagon_vm.h>
+
+#define DT_DRV_COMPAT qcom_hvm_timer
+
+/* HVM raises a fixed virtual interrupt when the timer expires */
+#define HEXAGON_TIMER_IRQ DT_INST_IRQN(0)
 
 #if defined(CONFIG_TEST)
 const int32_t z_sys_timer_irq_for_test = HEXAGON_TIMER_IRQ;
@@ -75,7 +79,7 @@ static int sys_clock_driver_init(void)
 	 */
 	z_sys_clock_hw_cycles_per_sec_set((uint32_t)(freq / hvm_timer_scale));
 
-	IRQ_CONNECT(HEXAGON_TIMER_IRQ, HEXAGON_TIMER_IRQ_PRIORITY, hexagon_timer_isr, NULL, 0);
+	IRQ_CONNECT(HEXAGON_TIMER_IRQ, 0, hexagon_timer_isr, NULL, 0);
 	irq_enable(HEXAGON_TIMER_IRQ);
 
 	timer_core_init();
