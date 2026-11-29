@@ -16,5 +16,23 @@ config SOC_SA8775P_CDSP1
 	help
 	  Compute DSP 1 of the SA8775P, a Hexagon v73.
 
+config SOC_SA8775P_ADSP
+	bool
+	select SOC_SA8775P
+	help
+	  Audio DSP (LPASS) of the SA8775P, a Hexagon v73.
+
+config SOC_SA8775P_GPDSP0
+	bool
+	select SOC_SA8775P
+	help
+	  General purpose DSP 0 of the SA8775P, a Hexagon v73.
+
+config SOC_SA8775P_GPDSP1
+	bool
+	select SOC_SA8775P
+	help
+	  General purpose DSP 1 of the SA8775P, a Hexagon v73.
+
 config SOC
 	default "sa8775p" if SOC_SA8775P

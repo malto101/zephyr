@@ -1,5 +1,8 @@
 socs:
   - name: sa8775p
     cpuclusters:
+      - name: adsp
       - name: cdsp0
       - name: cdsp1
+      - name: gpdsp0
+      - name: gpdsp1
