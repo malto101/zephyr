@@ -116,7 +116,7 @@ static mm_reg_t smem_partition(const struct device *dev, uint16_t host)
  * and set @p end to where the free space starts, or to 0 if the list looks
  * broken.
  */
-static mm_reg_t smem_find(mm_reg_t prt, uint16_t item, uint32_t *end)
+static mm_reg_t smem_find(mm_reg_t prt, uint16_t item, uint32_t *end, size_t *size)
 {
 	uint32_t free_unc = sys_read32(prt + PRT_FREE_UNC);
 	uint32_t off = PRT_HDR_SIZE;
@@ -132,6 +132,10 @@ static mm_reg_t smem_find(mm_reg_t prt, uint16_t item, uint32_t *end)
 			return 0;
 		}
 		if (FIELD_GET(ITEM_TAG_ID, tag) == item) {
+			if (size != NULL) {
+				*size = sys_read32(e + ITEM_SIZE) -
+					FIELD_GET(ITEM_PAD_DATA, sys_read32(e + ITEM_PADDING));
+			}
 			return e + ITEM_HDR_SIZE + pad_hdr;
 		}
 		off += ITEM_HDR_SIZE + pad_hdr + sys_read32(e + ITEM_SIZE);
@@ -141,12 +145,12 @@ static mm_reg_t smem_find(mm_reg_t prt, uint16_t item, uint32_t *end)
 	return 0;
 }
 
-mm_reg_t qcom_smem_get(const struct device *dev, uint16_t host, uint16_t item)
+mm_reg_t qcom_smem_get(const struct device *dev, uint16_t host, uint16_t item, size_t *size)
 {
 	mm_reg_t prt = smem_partition(dev, host);
 	uint32_t end;
 
-	return prt != 0 ? smem_find(prt, item, &end) : 0;
+	return prt != 0 ? smem_find(prt, item, &end, size) : 0;
 }
 
 mm_reg_t qcom_smem_alloc(const struct device *dev, uint16_t host, uint16_t item, size_t size)
@@ -164,7 +168,7 @@ mm_reg_t qcom_smem_alloc(const struct device *dev, uint16_t host, uint16_t item,
 
 	key = hw_spin_lock(cfg->lock.dev, cfg->lock.id);
 
-	e = smem_find(prt, item, &off);
+	e = smem_find(prt, item, &off, NULL);
 	if (e != 0 || off == 0U) {
 		goto out;
 	}

@@ -38,10 +38,11 @@ extern "C" {
  * @param dev SMEM device.
  * @param host SMEM host ID of the other processor.
  * @param item Item number.
+ * @param size If not NULL, set to the size of the item in bytes.
  *
  * @return Uncached address of the item, or 0 if there is no such item.
  */
-mm_reg_t qcom_smem_get(const struct device *dev, uint16_t host, uint16_t item);
+mm_reg_t qcom_smem_get(const struct device *dev, uint16_t host, uint16_t item, size_t *size);
 
 /**
  * @brief Find an item in the partition shared with another processor, and

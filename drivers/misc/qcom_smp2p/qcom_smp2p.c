@@ -188,7 +188,7 @@ static void smp2p_resolve_inbound(const struct device *dev)
 	struct smp2p_data *data = dev->data;
 
 	if (data->in == 0) {
-		data->in = qcom_smem_get(cfg->smem, cfg->remote_host, cfg->in_item);
+		data->in = qcom_smem_get(cfg->smem, cfg->remote_host, cfg->in_item, NULL);
 		if (data->in == 0) {
 			return;
 		}
