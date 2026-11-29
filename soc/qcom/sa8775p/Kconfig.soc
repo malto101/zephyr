@@ -10,5 +10,11 @@ config SOC_SA8775P_CDSP0
 	help
 	  Compute DSP 0 of the SA8775P, a Hexagon v73.
 
+config SOC_SA8775P_CDSP1
+	bool
+	select SOC_SA8775P
+	help
+	  Compute DSP 1 of the SA8775P, a Hexagon v73.
+
 config SOC
 	default "sa8775p" if SOC_SA8775P

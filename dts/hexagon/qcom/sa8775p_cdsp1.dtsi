@@ -1,0 +1,87 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Compute DSP 1 of the SA8775P, with Zephyr running as an HVM guest */
+
+#include <mem.h>
+#include <hexagon/hvm.dtsi>
+
+/ {
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "qcom,hexagon-v73";
+			reg = <0>;
+			/* QTimer rate. HVM also reports the rate at runtime. */
+			clock-frequency = <19200000>;
+		};
+	};
+
+	soc {
+		hwspinlock: hwlock@1f40000 {
+			compatible = "qcom,hwspinlock";
+			reg = <0x01f40000 0x20000>;
+			#hwlock-cells = <1>;
+			num-locks = <32>;
+			/* The lock owner ID is the SMEM host ID plus one */
+			proc-id = <13>;
+		};
+
+		/* The mailbox register frame of the compute DSP */
+		mbox: mailbox@412000 {
+			compatible = "qcom,mbox";
+			reg = <0x00412000 0x1000>;
+			interrupts = <HVM_IRQ_L2VIC(30) 0>;
+			#mbox-cells = <1>;
+		};
+	};
+
+	smem: smem@90900000 {
+		compatible = "qcom,smem";
+		reg = <0x90900000 DT_SIZE_M(2)>;
+		hwlocks = <&hwspinlock 3>;
+		/* SMEM host IDs: APPS 0, CDSP 5, NSP1 12 */
+		qcom,local-host = <12>;
+	};
+
+	smp2p-apss {
+		compatible = "qcom,smp2p";
+		qcom,tx-item = <617>;
+		qcom,rx-item = <616>;
+		qcom,local-host = <12>;
+		qcom,remote-host = <0>;
+		/* APSS (client 8), SMP2P signal (2) */
+		mboxes = <&mbox 0x80002>, <&mbox 0x80002>;
+		mbox-names = "tx", "rx";
+
+		smp2p_apss_state: remote-state {
+			qcom,entry = "remote-state";
+		};
+
+		smp2p_apss_request: host-request {
+			qcom,entry = "host-request";
+			qcom,inbound;
+		};
+	};
+
+	glink_apss: glink-apss {
+		compatible = "qcom,glink-smem";
+		qcom,local-host = <12>;
+		qcom,remote-host = <0>;
+		/* APSS (client 8), GLINK signal (0) */
+		mboxes = <&mbox 0x80000>, <&mbox 0x80000>;
+		mbox-names = "tx", "rx";
+	};
+
+	rproc-handshake {
+		compatible = "qcom,rproc-handshake";
+		qcom,state = <&smp2p_apss_state>;
+		qcom,request = <&smp2p_apss_request>;
+	};
+};

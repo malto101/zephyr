@@ -1,7 +1,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: Apache-2.0
 
-config SOC_SA8775P_CDSP0
+config SOC_SA8775P
 	select HEXAGON
 	select HEXAGON_HVM
 	select GEN_ISR_TABLES

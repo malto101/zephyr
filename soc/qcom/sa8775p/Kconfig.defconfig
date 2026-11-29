@@ -1,7 +1,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: Apache-2.0
 
-if SOC_SA8775P_CDSP0
+if SOC_SA8775P
 
 config SYS_CLOCK_HW_CYCLES_PER_SEC
 	default $(dt_node_int_prop_int,/cpus/cpu@0,clock-frequency)
@@ -21,4 +21,4 @@ config HWSPINLOCK
 config HEXAGON_HVM_MERGED_IMAGE
 	default y
 
-endif # SOC_SA8775P_CDSP0
+endif # SOC_SA8775P

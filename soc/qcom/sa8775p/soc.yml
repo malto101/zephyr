@@ -2,3 +2,4 @@ socs:
   - name: sa8775p
     cpuclusters:
       - name: cdsp0
+      - name: cdsp1
