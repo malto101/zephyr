@@ -1,0 +1,29 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Qualcomm GLINK over SMEM, used as an IPC service backend. Commands go
+  through one ring buffer per side in SMEM, and each side rings the other
+  through a mailbox. The host sees each channel as an RPMsg device.
+
+compatible: "qcom,glink-smem"
+
+include: base.yaml
+
+properties:
+  qcom,local-host:
+    type: int
+    required: true
+    description: SMEM host ID of this processor.
+
+  qcom,remote-host:
+    type: int
+    required: true
+    description: SMEM host ID of the other processor.
+
+  mboxes:
+    required: true
+
+  mbox-names:
+    required: true
+    description: '"tx" to ring the other side, "rx" to be rung by it.'

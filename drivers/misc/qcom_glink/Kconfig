@@ -1,0 +1,48 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+config QCOM_GLINK
+	bool "Qualcomm GLINK over SMEM"
+	default y
+	depends on DT_HAS_QCOM_GLINK_SMEM_ENABLED
+	depends on IPC_SERVICE && QCOM_SMEM && MBOX
+	help
+	  IPC service backend for Qualcomm GLINK, the RPMsg transport the
+	  host uses for its remote processors. Each endpoint is one GLINK
+	  channel; the endpoint name is the channel name.
+
+if QCOM_GLINK
+
+config QCOM_GLINK_INIT_PRIORITY
+	int "GLINK init priority"
+	default 52
+	help
+	  Must be higher than QCOM_SMEM_INIT_PRIORITY and lower than the
+	  priority of the endpoint users.
+
+config QCOM_GLINK_FIFO_SIZE
+	int "Transmit FIFO size"
+	default 16384
+	help
+	  Size of the SMEM ring buffer we write commands and data into.
+
+config QCOM_GLINK_CHANNELS
+	int "Number of channels"
+	default 1
+
+config QCOM_GLINK_REMOTE_INTENTS
+	int "Remote receive buffers tracked per channel"
+	default 8
+
+config QCOM_GLINK_RX_SIZE
+	int "Receive buffer size per channel"
+	default 512
+	help
+	  Size of the one receive buffer (intent) announced per channel.
+	  Larger messages from the host are dropped.
+
+module = QCOM_GLINK
+module-str = qcom_glink
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # QCOM_GLINK
