@@ -1,0 +1,14 @@
+sample:
+  name: OpenAMP over a mailbox and shared memory
+common:
+  tags:
+    - openamp
+    - mbox
+  build_only: true
+tests:
+  sample.ipc.openamp_mbox:
+    platform_allow:
+      - iq9075_evk/sa8775p/cdsp0
+      - iq9075_evk/sa8775p/cdsp1
+      - iq9075_evk/sa8775p/gpdsp0
+      - iq9075_evk/sa8775p/gpdsp1

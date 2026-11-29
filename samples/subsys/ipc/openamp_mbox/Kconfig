@@ -1,0 +1,21 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "OpenAMP over a mailbox and shared memory"
+
+config SAMPLE_OPENAMP_HOST
+	bool "Virtio driver side"
+	help
+	  This side owns the shared memory and the buffer pool and waits for the
+	  other side's endpoint. Start it first. The other side is the virtio
+	  device.
+
+config SAMPLE_OPENAMP_NUM_DESCS
+	int "Descriptors per vring"
+	default 16
+
+config SAMPLE_OPENAMP_ROUNDS
+	int "Round trips"
+	default 1000
+
+source "Kconfig.zephyr"

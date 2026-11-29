@@ -1,0 +1,19 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	openamp-mbox {
+		compatible = "zephyr,openamp-mbox-sample";
+		/* GPDSP0 (client 31), PING signal (3) */
+		mboxes = <&mbox 0x1f0003>, <&mbox 0x1f0003>;
+		mbox-names = "tx", "rx";
+		/* SMEM partition shared with GPDSP0 (host 17) */
+		smem = <&smem>;
+		smem-host = <17>;
+		smem-item = <1001>;
+		smem-size = <0x10000>;
+	};
+};

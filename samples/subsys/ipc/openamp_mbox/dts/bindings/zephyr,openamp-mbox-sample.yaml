@@ -1,0 +1,37 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Peer of the openamp_mbox sample. Set either memory-region, for a fixed
+  shared region, or the smem properties, for a Qualcomm SMEM item allocated
+  at runtime.
+
+compatible: "zephyr,openamp-mbox-sample"
+
+include: base.yaml
+
+properties:
+  mboxes:
+    required: true
+    description: tx kicks the peer, rx is the peer kicking us
+
+  mbox-names:
+    required: true
+
+  memory-region:
+    type: phandle
+    description: Shared memory node with a reg property
+
+  smem:
+    type: phandle
+    description: qcom,smem node
+
+  smem-host:
+    type: int
+    description: SMEM host ID of the peer, or 0xfffe for the global partition
+
+  smem-item:
+    type: int
+
+  smem-size:
+    type: int
