@@ -22,6 +22,14 @@
 		zephyr,sram = &sram0;
 		zephyr,flash = &sram0;
 		zephyr,ram-console = &ram_console;
+		zephyr,console = &rpmsg_console;
+	};
+
+	/* /dev/rpmsg/cdsp/rpmsg-raw on the host */
+	rpmsg_console: rpmsg-console {
+		compatible = "rpmsg-uart";
+		ipc = <&glink_apss>;
+		ept-name = "rpmsg-raw";
 	};
 
 	reserved-memory {
