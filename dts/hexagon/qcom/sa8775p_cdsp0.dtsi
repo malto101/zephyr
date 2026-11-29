@@ -70,6 +70,15 @@
 		};
 	};
 
+	glink_apss: glink-apss {
+		compatible = "qcom,glink-smem";
+		qcom,local-host = <5>;
+		qcom,remote-host = <0>;
+		/* APSS (client 8), GLINK signal (0) */
+		mboxes = <&mbox 0x80000>, <&mbox 0x80000>;
+		mbox-names = "tx", "rx";
+	};
+
 	rproc-handshake {
 		compatible = "qcom,rproc-handshake";
 		qcom,state = <&smp2p_apss_state>;
