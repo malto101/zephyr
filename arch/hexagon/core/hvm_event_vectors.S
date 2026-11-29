@@ -234,7 +234,7 @@ _pte_loop:
 	} :endloop0
 
 _page_table_done:
-#if DT_HAS_CHOSEN(zephyr_console)
+#ifdef HVM_CONSOLE_BASE
 	/* Map the chosen console device. The shared bit bypasses H2's
 	 * guestmap translation so the guest physical address is used
 	 * directly as the host address. U is set because console output

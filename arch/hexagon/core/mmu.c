@@ -95,7 +95,7 @@ static int hexagon_kernel_map_init(void)
 				 __HVM_PTE_R | __HVM_PTE_U);
 	hexagon_kernel_map_pages(ram_start, ram_end, __HVM_PTE_R | __HVM_PTE_W);
 
-#if DT_HAS_CHOSEN(zephyr_console)
+#ifdef HVM_CONSOLE_BASE
 	hexagon_kernel_map_block(HVM_CONSOLE_MAP_BASE,
 				 __HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_U | __HVM_PTE_SHARED,
 				 __HEXAGON_C_DEV);
@@ -122,7 +122,7 @@ int hexagon_fixed_map_contains(uintptr_t va, size_t size)
 	const uintptr_t ranges[][2] = {
 		{ ROUND_DOWN((uintptr_t)__text_region_start, CONFIG_MMU_PAGE_SIZE),
 		  ROUND_UP((uintptr_t)_image_ram_end, CONFIG_MMU_PAGE_SIZE) },
-#if DT_HAS_CHOSEN(zephyr_console)
+#ifdef HVM_CONSOLE_BASE
 		{ HVM_CONSOLE_MAP_BASE, HVM_CONSOLE_MAP_BASE + HVM_BLOCK_SIZE },
 #endif
 		{ HVM_KERNEL_BASE, HVM_KERNEL_BASE + HVM_KERNEL_SIZE },

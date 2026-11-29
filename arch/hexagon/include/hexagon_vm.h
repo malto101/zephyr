@@ -31,7 +31,8 @@
 #define HVM_KERNEL_SIZE DT_REG_SIZE(DT_NODELABEL(hvm_kernel))
 #endif
 
-#if DT_HAS_CHOSEN(zephyr_console)
+/* Memory-mapped console device, if the chosen console has registers */
+#if DT_HAS_CHOSEN(zephyr_console) && DT_NODE_HAS_PROP(DT_CHOSEN(zephyr_console), reg)
 #define HVM_CONSOLE_BASE       DT_REG_ADDR(DT_CHOSEN(zephyr_console))
 #define HVM_CONSOLE_MAP_BASE   (HVM_CONSOLE_BASE & ~(HVM_BLOCK_SIZE - 1))
 #define HVM_CONSOLE_PDE_OFFSET ((HVM_CONSOLE_BASE >> 22) << 2)
