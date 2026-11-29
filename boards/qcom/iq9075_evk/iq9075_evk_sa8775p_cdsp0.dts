@@ -7,30 +7,13 @@
 /dts-v1/;
 
 #include <hexagon/qcom/sa8775p_cdsp0.dtsi>
+#include "iq9075_evk_sa8775p.dtsi"
 
-/*
- * Zephyr on compute DSP 0, running as an HVM guest. The host loads a
- * single image into the cdsp0 carveout at 0x9b500000 (30MB). HVM sits at
- * 0x9b800000 and Zephyr at 0x9c000000.
- */
+/* The cdsp0 carveout starts at 0x9b500000 (30 MiB) */
 
 / {
 	model = "Qualcomm IQ-9075 EVK CDSP0";
 	compatible = "qcom,iq9075-evk-cdsp0", "qcom,sa8775p";
-
-	chosen {
-		zephyr,sram = &sram0;
-		zephyr,flash = &sram0;
-		zephyr,ram-console = &ram_console;
-		zephyr,console = &rpmsg_console;
-	};
-
-	/* /dev/rpmsg/cdsp/rpmsg-raw on the host */
-	rpmsg_console: rpmsg-console {
-		compatible = "rpmsg-uart";
-		ipc = <&glink_apss>;
-		ept-name = "rpmsg-raw";
-	};
 
 	reserved-memory {
 		#address-cells = <1>;

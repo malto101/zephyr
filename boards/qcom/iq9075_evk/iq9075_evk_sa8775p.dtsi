@@ -1,0 +1,27 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Shared by every IQ-9075 EVK DSP target. The host loads a single image
+ * into the DSP carveout: HVM (8 MiB), then Zephyr (16 MiB), then the RAM
+ * console (64 KiB). The DSP dts places them.
+ */
+
+/ {
+	chosen {
+		zephyr,sram = &sram0;
+		zephyr,flash = &sram0;
+		zephyr,ram-console = &ram_console;
+		zephyr,console = &rpmsg_console;
+	};
+
+	/* /dev/rpmsg/<remoteproc edge>/rpmsg-raw on the host */
+	rpmsg_console: rpmsg-console {
+		compatible = "rpmsg-uart";
+		ipc = <&glink_apss>;
+		ept-name = "rpmsg-raw";
+	};
+};
