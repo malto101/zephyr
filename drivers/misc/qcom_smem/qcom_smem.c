@@ -7,8 +7,9 @@
 /*
  * Qualcomm shared memory (SMEM). SMEM is a DDR region that the boot loader
  * splits into partitions, one per pair of processors. Each partition holds
- * numbered items. This driver only handles those private partitions. It can
- * look up an item and allocate a new one from the uncached area.
+ * numbered items. A global partition is shared by all hosts. This driver
+ * handles these partitions, not the legacy item table. It can look up an
+ * item and allocate a new one from the uncached area.
  */
 
 #define DT_DRV_COMPAT qcom_smem
@@ -73,6 +74,10 @@ static bool smem_hosts_match(const struct smem_config *cfg, uint32_t hosts, uint
 {
 	uint16_t h0 = FIELD_GET(HOSTS_FIRST, hosts);
 	uint16_t h1 = FIELD_GET(HOSTS_SECOND, hosts);
+
+	if (host == QCOM_SMEM_HOST_GLOBAL) {
+		return h0 == QCOM_SMEM_HOST_GLOBAL && h1 == QCOM_SMEM_HOST_GLOBAL;
+	}
 
 	return (h0 == cfg->local_host && h1 == host) || (h0 == host && h1 == cfg->local_host);
 }

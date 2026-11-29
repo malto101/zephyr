@@ -32,11 +32,14 @@ extern "C" {
  * @{
  */
 
+/** Host ID that selects the global partition, shared by all hosts */
+#define QCOM_SMEM_HOST_GLOBAL 0xfffeU
+
 /**
  * @brief Find an item in the partition shared with another processor.
  *
  * @param dev SMEM device.
- * @param host SMEM host ID of the other processor.
+ * @param host SMEM host ID of the other processor, or QCOM_SMEM_HOST_GLOBAL.
  * @param item Item number.
  * @param size If not NULL, set to the size of the item in bytes.
  *
@@ -52,7 +55,7 @@ mm_reg_t qcom_smem_get(const struct device *dev, uint16_t host, uint16_t item, s
  * may be allocating at the same time.
  *
  * @param dev SMEM device.
- * @param host SMEM host ID of the other processor.
+ * @param host SMEM host ID of the other processor, or QCOM_SMEM_HOST_GLOBAL.
  * @param item Item number.
  * @param size Size in bytes to allocate if the item is new.
  *
