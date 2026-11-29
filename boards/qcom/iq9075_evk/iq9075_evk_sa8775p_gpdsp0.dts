@@ -1,0 +1,40 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/dts-v1/;
+
+#include <hexagon/qcom/sa8775p_gpdsp0.dtsi>
+#include "iq9075_evk_sa8775p.dtsi"
+
+/* The gpdsp0 carveout starts at 0x97800000 (30 MiB) */
+
+/ {
+	model = "Qualcomm IQ-9075 EVK GPDSP0";
+	compatible = "qcom,iq9075-evk-gpdsp0", "qcom,sa8775p";
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		hvm_kernel: hvm-kernel@97800000 {
+			reg = <0x97800000 DT_SIZE_M(8)>;
+		};
+
+		/* The host can read it from a coredump, see the board doc */
+		ram_console: memory@99000000 {
+			compatible = "zephyr,memory-region";
+			reg = <0x99000000 DT_SIZE_K(64)>;
+			zephyr,memory-region = "RAM_CONSOLE";
+		};
+	};
+
+	sram0: memory@98000000 {
+		device_type = "memory";
+		compatible = "mmio-sram";
+		reg = <0x98000000 DT_SIZE_M(16)>;
+	};
+};
