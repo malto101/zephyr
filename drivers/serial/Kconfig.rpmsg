@@ -3,8 +3,9 @@
 
 config UART_RPMSG
 	bool "Use RPMSG uart"
-	depends on RPMSG_SERVICE
+	depends on RPMSG_SERVICE || IPC_SERVICE
 	depends on DT_HAS_RPMSG_UART_ENABLED
+	select SERIAL_HAS_DRIVER
 	select SERIAL_HAS_POST_KERNEL_INIT
 	help
 	  Enable uart using RPMSG.
@@ -19,5 +20,29 @@ config UART_RPMSG_RX_BUF_SIZE
 	default 64
 	help
 	  This option can be used to set the size of receive buffer.
+
+config UART_RPMSG_TX_BUF_SIZE
+	int "Size of internal tx buffer"
+	default 4096
+	range 1 32767 if !RING_BUFFER_LARGE
+	depends on IPC_SERVICE
+	help
+	  Output is kept here until the endpoint is bound and the remote has
+	  a buffer free. Only used with an IPC service instance.
+
+config UART_RPMSG_TX_STACK_SIZE
+	int "Stack size of the tx thread"
+	default 1024
+	depends on IPC_SERVICE
+	help
+	  Partial lines and output written before the endpoint is bound are
+	  sent from a thread at the lowest application priority, so that it
+	  does not preempt the application.
+
+config UART_RPMSG_INIT_PRIORITY
+	int "Init priority"
+	default SERIAL_INIT_PRIORITY
+	help
+	  With an IPC service instance, this must be after the backend.
 
 endif # UART_RPMSG
