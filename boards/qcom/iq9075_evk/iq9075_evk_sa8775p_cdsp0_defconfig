@@ -14,6 +14,9 @@ CONFIG_UART_CONSOLE=y
 CONFIG_IPC_SERVICE=y
 CONFIG_UART_RPMSG=y
 CONFIG_UART_RPMSG_INIT_PRIORITY=53
+# Keeps the output until the host opens the channel
+CONFIG_UART_RPMSG_TX_BUF_SIZE=65536
+CONFIG_RING_BUFFER_LARGE=y
 
 # HVM maps all of DDR as cached. Devices and SMEM need uncached pages.
 CONFIG_HEXAGON_MMU=y
