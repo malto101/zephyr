@@ -116,8 +116,27 @@ void z_hexagon_event_exit_user_sync(void)
 
 /* Handle general exceptions */
 #define GSR_CAUSE_MASK 0xFFFFU
+#define GSR_UM BIT(31)
 #define HEXAGON_CAUSE_NO_COPROC   0x16U
 #define HEXAGON_CAUSE_STACK_LIMIT 0x27U
+
+/*
+ * In user mode the hardware reports the MMU fault of the allocframe store
+ * below the stack instead of the FRAMELIMIT check.
+ */
+static bool z_hexagon_user_stack_overflow(const struct event_context *ctx)
+{
+#if defined(CONFIG_HW_STACK_PROTECTION) && defined(CONFIG_USERSPACE)
+	uint32_t limit = _current->arch.user_framelimit;
+
+	return (ctx->gsr & GSR_UM) != 0U &&
+	       (_current->arch.flags & HEXAGON_THREAD_FLAG_STACK_PROT) != 0U &&
+	       ctx->badva < limit && ctx->badva >= limit - HEXAGON_STACK_LIMIT_HEADROOM;
+#else
+	ARG_UNUSED(ctx);
+	return false;
+#endif
+}
 
 static void z_hexagon_exception_handler(unsigned int event_num,
 					struct event_context *ctx)
@@ -136,7 +155,7 @@ static void z_hexagon_exception_handler(unsigned int event_num,
 
 	LOG_ERR("exception: cause=0x%x pc=0x%x", cause, ctx->gelr);
 
-	if (cause == HEXAGON_CAUSE_STACK_LIMIT) {
+	if (cause == HEXAGON_CAUSE_STACK_LIMIT || z_hexagon_user_stack_overflow(ctx)) {
 		z_hexagon_fatal_error_ctx(K_ERR_STACK_CHK_FAIL, event_num, ctx);
 	}
 
