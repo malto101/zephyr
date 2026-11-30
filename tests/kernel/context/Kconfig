@@ -6,6 +6,8 @@ config MAX_IDLE_WAKES
 	default 1 if NRF53_SYNC_RTC
 	default 3 if RENESAS_RX_TIMER_CMT
 	default 1 if INTEL_ADSP_SIM
+	# The remote acknowledges each console message with an interrupt
+	default 4 if UART_RPMSG
 	default 0
 	help
 	  The platform may have some component running in the background while the k_cpu_idle test is
