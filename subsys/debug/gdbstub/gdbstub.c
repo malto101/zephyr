@@ -904,7 +904,7 @@ int gdb_init(void)
 }
 
 #ifdef CONFIG_GDBSTUB_ENTER_IMMEDIATELY
-#ifdef CONFIG_XTENSA
+#if defined(CONFIG_XTENSA) || defined(CONFIG_HEXAGON)
 /*
  * Interrupt stacks are being setup during init and are not
  * available before POST_KERNEL. Xtensa needs to trigger
@@ -912,6 +912,9 @@ int gdb_init(void)
  * initialized in POST_KERNEL, or else the interrupt would not be
  * using the correct interrupt stack and will result in
  * double exception.
+ *
+ * Hexagon enters the stub from a trap0 event, whose exit path picks the
+ * next thread from the ready queue, which is not set up before POST_KERNEL.
  */
 SYS_INIT(gdb_init, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT);
 #else

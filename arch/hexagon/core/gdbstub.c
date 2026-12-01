@@ -1,0 +1,548 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Breakpoints are trap0(#0xdb), which HVM delivers as a trap0 event with
+ * the immediate in GSR.CAUSE and GELR at the next packet. HVM has no
+ * single-step for guests, so 's' places temporary breakpoints at every
+ * address the current packet can continue to.
+ */
+
+#include <string.h>
+#include <zephyr/kernel.h>
+#include <zephyr/debug/gdbstub.h>
+#include <zephyr/linker/linker-defs.h>
+#include <zephyr/sys/util.h>
+#include <kernel_internal.h>
+#include <hexagon_vm.h>
+#include <hexagon_fatal.h>
+#include <event_context.h>
+
+#define GSR_CAUSE_MASK 0xffU
+#define GSR_IE         BIT(30)
+
+/* Packet parse bits, 15:14 of each instruction word */
+#define PARSE_BITS(w)  (((w) >> 14) & 0x3U)
+#define PARSE_DUPLEX   0x0U
+#define PARSE_LOOP_END 0x2U
+#define PARSE_PKT_END  0x3U
+#define ICLASS(w)      ((w) >> 28)
+
+#define MAX_PACKET_WORDS 4U
+#define MAX_BREAKPOINTS  8U
+/* Fall-through, two loop ends, three words and a duplex */
+#define MAX_STEP_TARGETS 8U
+
+struct hexagon_gdb_bp {
+	uint32_t addr;
+	uint32_t insn;
+};
+
+static struct gdb_ctx debug_ctx;
+static struct hexagon_gdb_bp breakpoints[MAX_BREAKPOINTS];
+static struct hexagon_gdb_bp step_bps[MAX_STEP_TARGETS];
+static size_t step_bp_count;
+static bool step_pending;
+static uint32_t step_saved_ie;
+
+const struct gdb_mem_region gdb_mem_region_array[] = {
+	{
+		.start = CONFIG_SRAM_BASE_ADDRESS,
+		.end = CONFIG_SRAM_BASE_ADDRESS + KB(CONFIG_SRAM_SIZE),
+		.attributes = GDB_MEM_REGION_RW,
+		.alignment = 1,
+	},
+};
+
+const size_t gdb_mem_num_regions = ARRAY_SIZE(gdb_mem_region_array);
+
+BUILD_ASSERT(offsetof(struct arch_esf, pc) == (HEXAGON_GDB_PC * sizeof(uint32_t)),
+	     "arch_esf must start with r0-r31");
+
+/* EVENT_EXIT restores r0-r15, r28, r31 and the event context control registers. */
+static bool reg_writable(uint32_t regno)
+{
+	return (regno < HEXAGON_GDB_R16) || (regno == HEXAGON_GDB_R28) ||
+	       ((regno >= HEXAGON_GDB_LR) && (regno <= HEXAGON_GDB_USR));
+}
+
+static bool insn_patch(uint32_t addr, uint32_t *orig)
+{
+	volatile uint32_t *p = (volatile uint32_t *)addr;
+	uint8_t align;
+
+	if (((addr & 0x3U) != 0U) || !gdb_mem_can_write(addr, sizeof(uint32_t), &align)) {
+		return false;
+	}
+
+	*orig = *p;
+	*p = HEXAGON_GDB_BREAK_INSN;
+	(void)hexagon_vm_cache_idsync(addr, sizeof(uint32_t));
+
+	return true;
+}
+
+static void insn_restore(const struct hexagon_gdb_bp *bp)
+{
+	*(volatile uint32_t *)bp->addr = bp->insn;
+	(void)hexagon_vm_cache_idsync(bp->addr, sizeof(uint32_t));
+}
+
+static struct hexagon_gdb_bp *bp_find(struct hexagon_gdb_bp *bps, size_t count, uint32_t addr)
+{
+	for (size_t i = 0; i < count; i++) {
+		if ((bps[i].addr == addr) && (addr != 0U)) {
+			return &bps[i];
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * PC-relative branch target. The encoded field omits the two low bits
+ * unless a constant extender supplies bits 31:6.
+ */
+static uint32_t rel_target(uint32_t pc, uint32_t field, uint32_t bits, bool ext, uint32_t ext_val)
+{
+	if (ext) {
+		return pc + (ext_val | (field & 0x3fU));
+	}
+
+	return pc + (uint32_t)sign_extend(field << 2, (uint8_t)(bits - 1U));
+}
+
+/* dealloc_return loads the return address from Rs + 4, xor FRAMEKEY. */
+static bool return_target(uint32_t rs, uint32_t *target)
+{
+	uint32_t addr = debug_ctx.regs[rs] + sizeof(uint32_t);
+	uint32_t key;
+	uint8_t align;
+
+	if (((addr & 0x3U) != 0U) || !gdb_mem_can_read(addr, sizeof(uint32_t), &align)) {
+		return false;
+	}
+
+	__asm__ volatile("%0 = framekey" : "=r"(key));
+	*target = *(volatile uint32_t *)addr ^ key;
+
+	return true;
+}
+
+/* Duplex sub-instructions jumpr r31 and dealloc_return, with conditions */
+static size_t duplex_targets(uint32_t sub, uint32_t *targets)
+{
+	if ((sub & 0x1ff8U) == 0x1fc0U) {
+		targets[0] = debug_ctx.regs[HEXAGON_GDB_LR];
+		return 1;
+	}
+
+	if (((sub & 0x1ff8U) == 0x1f40U) && return_target(HEXAGON_GDB_FP, &targets[0])) {
+		return 1;
+	}
+
+	return 0;
+}
+
+/*
+ * All addresses the packet at pc can continue to. Conditions are not
+ * evaluated: every possible target is returned.
+ */
+static size_t step_targets(uint32_t pc, uint32_t *targets)
+{
+	uint32_t words[MAX_PACKET_WORDS];
+	uint32_t ext_val = 0U;
+	bool ext = false;
+	size_t count = 0;
+	size_t n = 0;
+	uint8_t align;
+
+	while (n < MAX_PACKET_WORDS) {
+		uint32_t addr = pc + (n * sizeof(uint32_t));
+		uint32_t w;
+
+		if (!gdb_mem_can_read(addr, sizeof(uint32_t), &align)) {
+			break;
+		}
+
+		w = *(volatile uint32_t *)addr;
+		words[n] = w;
+		n++;
+
+		if ((PARSE_BITS(w) == PARSE_PKT_END) || (PARSE_BITS(w) == PARSE_DUPLEX)) {
+			break;
+		}
+	}
+
+	targets[count] = pc + (n * sizeof(uint32_t));
+	count++;
+
+	/* Loop end markers in the parse bits of the first two words */
+	if ((n > 1U) && (PARSE_BITS(words[0]) == PARSE_LOOP_END)) {
+		targets[count] = debug_ctx.regs[HEXAGON_GDB_SA0];
+		count++;
+	}
+
+	if ((n > 2U) && (PARSE_BITS(words[1]) == PARSE_LOOP_END)) {
+		targets[count] = debug_ctx.regs[HEXAGON_GDB_SA1];
+		count++;
+	}
+
+	for (size_t i = 0; i < n; i++) {
+		uint32_t w = words[i];
+		uint32_t field;
+		bool found = false;
+
+		if (PARSE_BITS(w) == PARSE_DUPLEX) {
+			count += duplex_targets(w & 0x1fffU, &targets[count]);
+			count += duplex_targets((w >> 16) & 0x1fffU, &targets[count]);
+			continue;
+		}
+
+		switch (ICLASS(w)) {
+		case 0x0:
+			/* Constant extender for the next instruction */
+			ext = true;
+			ext_val = (((w >> 16) & 0xfffU) << 20) | ((w & 0x3fffU) << 6);
+			continue;
+		case 0x1:
+		case 0x2:
+			/* Compare and jump */
+			field = (((w >> 20) & 0x3U) << 7) | ((w >> 1) & 0x7fU);
+			targets[count] = rel_target(pc, field, 11U, ext, ext_val);
+			found = true;
+			break;
+		case 0x5:
+			if ((w >> 26) == 0x16U) {
+				/* jump, call */
+				field = (((w >> 16) & 0x1ffU) << 13) | ((w >> 1) & 0x1fffU);
+				targets[count] = rel_target(pc, field, 24U, ext, ext_val);
+				found = true;
+			} else if ((w >> 25) == 0x2eU) {
+				/* if (Pu) jump, call */
+				field = (((w >> 22) & 0x3U) << 13) | (((w >> 16) & 0x1fU) << 8) |
+					(((w >> 13) & 0x1U) << 7) | ((w >> 1) & 0x7fU);
+				targets[count] = rel_target(pc, field, 17U, ext, ext_val);
+				found = true;
+			} else if ((w >> 26) == 0x14U) {
+				/* jumpr, callr */
+				targets[count] = debug_ctx.regs[(w >> 16) & 0x1fU];
+				found = true;
+			} else {
+				/* Not a branch */
+			}
+			break;
+		case 0x6:
+			if ((w >> 24) == 0x61U) {
+				/* if (Rs cmp #0) jump */
+				field = (((w >> 21) & 0x1U) << 12) | (((w >> 13) & 0x1U) << 11) |
+					((w >> 1) & 0x7ffU);
+				targets[count] = rel_target(pc, field, 15U, ext, ext_val);
+				found = true;
+			}
+			break;
+		case 0x9:
+			if ((w >> 21) == 0x4b0U) {
+				/* dealloc_return */
+				found = return_target((w >> 16) & 0x1fU, &targets[count]);
+			}
+			break;
+		default:
+			break;
+		}
+
+		ext = false;
+		if (found) {
+			count++;
+		}
+	}
+
+	return count;
+}
+
+static bool is_text(uint32_t addr)
+{
+	return (addr >= (uintptr_t)__text_region_start) &&
+	       (addr < (uintptr_t)__text_region_end) && ((addr & 0x3U) == 0U);
+}
+
+/* Whether the packet at pc can trap, e.g. to read or change IE */
+static bool packet_traps(uint32_t pc)
+{
+	uint8_t align;
+
+	for (size_t i = 0; i < MAX_PACKET_WORDS; i++) {
+		uint32_t addr = pc + (i * sizeof(uint32_t));
+		uint32_t w;
+
+		if (!gdb_mem_can_read(addr, sizeof(uint32_t), &align)) {
+			return true;
+		}
+
+		w = *(volatile uint32_t *)addr;
+		/* trap0, trap1, pause */
+		if ((w & 0xff000000U) == 0x54000000U) {
+			return true;
+		}
+
+		if ((PARSE_BITS(w) == PARSE_PKT_END) || (PARSE_BITS(w) == PARSE_DUPLEX)) {
+			break;
+		}
+	}
+
+	return false;
+}
+
+/* Returns true if every target that does not already trap was patched. */
+static bool step_insert(uint32_t pc)
+{
+	uint32_t targets[MAX_STEP_TARGETS];
+	size_t count = step_targets(pc, targets);
+	bool all = true;
+
+	for (size_t i = 0; i < count; i++) {
+		uint32_t t = targets[i];
+		struct hexagon_gdb_bp *bp = &step_bps[step_bp_count];
+
+		if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), t) != NULL) ||
+		    (bp_find(step_bps, step_bp_count, t) != NULL)) {
+			continue;
+		}
+
+		/* A target at pc would trap before the packet runs. */
+		if ((t == pc) || !is_text(t) || !insn_patch(t, &bp->insn)) {
+			all = false;
+			continue;
+		}
+
+		bp->addr = t;
+		step_bp_count++;
+	}
+
+	return all;
+}
+
+static void step_remove(void)
+{
+	while (step_bp_count > 0U) {
+		step_bp_count--;
+		insn_restore(&step_bps[step_bp_count]);
+		step_bps[step_bp_count].addr = 0U;
+	}
+}
+
+static void regs_from_ctx(const struct event_context *ctx, uint32_t pc)
+{
+	struct arch_esf esf;
+	uint32_t *regs = debug_ctx.regs;
+
+	z_hexagon_esf_from_ctx(&esf, HEXAGON_EVENT_TRAP0, ctx);
+	memcpy(regs, &esf, HEXAGON_GDB_PC * sizeof(uint32_t));
+
+	regs[HEXAGON_GDB_PC] = pc;
+	regs[HEXAGON_GDB_P3_0] = ctx->pred_regs;
+	regs[HEXAGON_GDB_SA0] = ctx->sa0;
+	regs[HEXAGON_GDB_LC0] = ctx->lc0;
+	regs[HEXAGON_GDB_SA1] = ctx->sa1;
+	regs[HEXAGON_GDB_LC1] = ctx->lc1;
+	regs[HEXAGON_GDB_M0] = ctx->m0;
+	regs[HEXAGON_GDB_M1] = ctx->m1;
+	regs[HEXAGON_GDB_USR] = ctx->usr;
+	__asm__ volatile("%0 = ugp" : "=r"(regs[HEXAGON_GDB_UGP]));
+	__asm__ volatile("%0 = gp" : "=r"(regs[HEXAGON_GDB_GP]));
+}
+
+static void regs_to_ctx(struct event_context *ctx)
+{
+	const uint32_t *regs = debug_ctx.regs;
+
+	for (size_t i = 0; i < 8U; i++) {
+		uint32_t *pair = &ctx->r0_r1[0] + (i * 2U);
+
+		pair[0] = regs[i * 2U];
+		pair[1] = regs[(i * 2U) + 1U];
+	}
+
+	ctx->r28 = regs[HEXAGON_GDB_R28];
+	ctx->link_reg = regs[HEXAGON_GDB_LR];
+	ctx->gelr = regs[HEXAGON_GDB_PC];
+	ctx->pred_regs = regs[HEXAGON_GDB_P3_0];
+	ctx->sa0 = regs[HEXAGON_GDB_SA0];
+	ctx->lc0 = regs[HEXAGON_GDB_LC0];
+	ctx->sa1 = regs[HEXAGON_GDB_SA1];
+	ctx->lc1 = regs[HEXAGON_GDB_LC1];
+	ctx->m0 = regs[HEXAGON_GDB_M0];
+	ctx->m1 = regs[HEXAGON_GDB_M1];
+	ctx->usr = regs[HEXAGON_GDB_USR];
+}
+
+bool z_hexagon_gdb_trap(struct event_context *ctx)
+{
+	uint32_t pc = ctx->gelr;
+	uint32_t trap_pc = pc - sizeof(uint32_t);
+
+	if ((ctx->gsr & GSR_CAUSE_MASK) != HEXAGON_GDB_BREAK_CAUSE) {
+		return false;
+	}
+
+	/*
+	 * Stopped at a breakpoint: report its address and resume there once
+	 * it is removed. Other trap0(#0xdb) resume after the trap.
+	 */
+	if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), trap_pc) != NULL) ||
+	    (bp_find(step_bps, step_bp_count, trap_pc) != NULL)) {
+		pc = trap_pc;
+	}
+
+	step_remove();
+	ctx->gsr |= step_saved_ie;
+	step_saved_ie = 0U;
+	regs_from_ctx(ctx, pc);
+
+	debug_ctx.exception = GDB_EXCEPTION_BREAKPOINT;
+	step_pending = false;
+	(void)z_gdb_main_loop(&debug_ctx);
+
+	regs_to_ctx(ctx);
+	pc = debug_ctx.regs[HEXAGON_GDB_PC];
+
+	/*
+	 * Step with interrupts masked so the next stop is not in an ISR.
+	 * Packets that trap may read or change IE, so they run unmasked,
+	 * as does any step that might not stop again.
+	 */
+	if (step_pending && step_insert(pc) && !packet_traps(pc)) {
+		step_saved_ie = ctx->gsr & GSR_IE;
+		ctx->gsr &= ~GSR_IE;
+	}
+
+	return true;
+}
+
+void arch_gdb_init(void)
+{
+	__asm__ volatile("trap0(#0xdb)" ::: "memory");
+}
+
+void arch_gdb_continue(void)
+{
+	step_pending = false;
+}
+
+void arch_gdb_step(void)
+{
+	step_pending = true;
+}
+
+size_t arch_gdb_reg_readall(struct gdb_ctx *ctx, uint8_t *buf, size_t buflen)
+{
+	if (buflen < ((sizeof(ctx->regs) * 2U) + 1U)) {
+		return 0;
+	}
+
+	return bin2hex((const uint8_t *)ctx->regs, sizeof(ctx->regs), buf, buflen);
+}
+
+size_t arch_gdb_reg_writeall(struct gdb_ctx *ctx, uint8_t *hex, size_t hexlen)
+{
+	uint32_t regs[HEXAGON_GDB_NUM_REGS];
+
+	if (hexlen != (sizeof(regs) * 2U)) {
+		return 0;
+	}
+
+	if (hex2bin(hex, hexlen, (uint8_t *)regs, sizeof(regs)) == 0U) {
+		return 0;
+	}
+
+	/* Read-only registers are ignored. */
+	for (uint32_t i = 0; i < HEXAGON_GDB_NUM_REGS; i++) {
+		if (reg_writable(i)) {
+			ctx->regs[i] = regs[i];
+		}
+	}
+
+	return hexlen;
+}
+
+size_t arch_gdb_reg_readone(struct gdb_ctx *ctx, uint8_t *buf, size_t buflen, uint32_t regno)
+{
+	if ((regno >= HEXAGON_GDB_NUM_REGS) || (buflen < ((sizeof(uint32_t) * 2U) + 1U))) {
+		return 0;
+	}
+
+	return bin2hex((const uint8_t *)&ctx->regs[regno], sizeof(uint32_t), buf, buflen);
+}
+
+size_t arch_gdb_reg_writeone(struct gdb_ctx *ctx, uint8_t *hex, size_t hexlen, uint32_t regno)
+{
+	if ((regno >= HEXAGON_GDB_NUM_REGS) || !reg_writable(regno) ||
+	    (hexlen != (sizeof(uint32_t) * 2U))) {
+		return 0;
+	}
+
+	return hex2bin(hex, hexlen, (uint8_t *)&ctx->regs[regno], sizeof(uint32_t));
+}
+
+int arch_gdb_add_breakpoint(struct gdb_ctx *ctx, uint8_t type, uintptr_t addr, uint32_t kind)
+{
+	struct hexagon_gdb_bp *bp = NULL;
+
+	ARG_UNUSED(ctx);
+	ARG_UNUSED(kind);
+
+	/* Software breakpoints only */
+	if (type != 0U) {
+		return -2;
+	}
+
+	if (bp_find(breakpoints, ARRAY_SIZE(breakpoints), addr) != NULL) {
+		return 0;
+	}
+
+	for (size_t i = 0; (bp == NULL) && (i < ARRAY_SIZE(breakpoints)); i++) {
+		if (breakpoints[i].addr == 0U) {
+			bp = &breakpoints[i];
+		}
+	}
+
+	if ((bp == NULL) || (addr == 0U) || !insn_patch(addr, &bp->insn)) {
+		return -1;
+	}
+
+	bp->addr = addr;
+
+	return 0;
+}
+
+int arch_gdb_remove_breakpoint(struct gdb_ctx *ctx, uint8_t type, uintptr_t addr, uint32_t kind)
+{
+	struct hexagon_gdb_bp *bp;
+
+	ARG_UNUSED(ctx);
+	ARG_UNUSED(kind);
+
+	if (type != 0U) {
+		return -2;
+	}
+
+	bp = bp_find(breakpoints, ARRAY_SIZE(breakpoints), addr);
+	if (bp == NULL) {
+		return -1;
+	}
+
+	insn_restore(bp);
+	bp->addr = 0U;
+
+	return 0;
+}
+
+void arch_gdb_post_memory_write(uintptr_t addr, size_t len, uint8_t align)
+{
+	ARG_UNUSED(align);
+
+	(void)hexagon_vm_cache_idsync(addr, len);
+}

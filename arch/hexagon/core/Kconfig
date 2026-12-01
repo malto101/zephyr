@@ -13,6 +13,10 @@ config MAIN_STACK_SIZE
 	default 4096 if COVERAGE_GCOV
 	default 2048
 
+config GDBSTUB_BUF_SZ
+	# A 'g' reply is 43 registers, 344 hex digits.
+	default 352 if GDBSTUB
+
 config PRIVILEGED_STACK_SIZE
 	# Sizes thread->arch.priv_stack, the kernel-side stack each K_USER
 	# thread uses for event/syscall handling (see arch_user_mode_enter()).
