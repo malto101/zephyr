@@ -46,7 +46,7 @@
 #define EVENT_CTX_GBADVA    0x74
 /* EVENT_EXIT reuses the GOSP slot after the handler returns. */
 #define EVENT_CTX_SCRATCH   EVENT_CTX_GOSP
-#ifdef CONFIG_DEBUG_COREDUMP
+#if defined(CONFIG_DEBUG_COREDUMP) || defined(CONFIG_GDBSTUB)
 #define EVENT_CTX_R16_R17   0x78
 #define EVENT_CTX_R18_R19   0x80
 #define EVENT_CTX_R20_R21   0x88
@@ -54,6 +54,12 @@
 #define EVENT_CTX_R24_R25   0x98
 #define EVENT_CTX_R26_R27   0xA0
 #define EVENT_CTX_SIZE      0xA8  /* 8-byte aligned */
+/* Highest event number that saves r16-r27: fault events, or all for GDB. */
+#ifdef CONFIG_GDBSTUB
+#define EVENT_CALLEE_SAVE_MAX 7
+#else
+#define EVENT_CALLEE_SAVE_MAX 3
+#endif
 #else
 #define EVENT_CTX_SIZE      0x78  /* 8-byte aligned */
 #endif
@@ -160,11 +166,11 @@ GDATA(_kernel)
 	/* Save r28 (caller-saved, not part of r0-r15 register pairs) */
 	memw(r29+#EVENT_CTX_R28) = r28
 
-#ifdef CONFIG_DEBUG_COREDUMP
-.if \event_num <= 3
+#if defined(CONFIG_DEBUG_COREDUMP) || defined(CONFIG_GDBSTUB)
+.if \event_num <= EVENT_CALLEE_SAVE_MAX
 	/*
-	 * The coredump wants r16-r27 too. C handlers preserve them, so
-	 * EVENT_EXIT has nothing to restore.
+	 * The coredump and the GDB stub want r16-r27 too. C handlers
+	 * preserve them, so EVENT_EXIT has nothing to restore.
 	 */
 	{
 		memd(r29+#EVENT_CTX_R16_R17) = r17:16

@@ -112,9 +112,8 @@ bool z_hexagon_event_frame_fp_get(const struct event_context *ctx, uint32_t *fp)
 }
 
 
-static void z_hexagon_esf_from_ctx(struct arch_esf *esf,
-					unsigned int event_type,
-					const struct event_context *ctx)
+void z_hexagon_esf_from_ctx(struct arch_esf *esf, unsigned int event_type,
+			    const struct event_context *ctx)
 {
 	uint32_t fp;
 
@@ -140,9 +139,9 @@ static void z_hexagon_esf_from_ctx(struct arch_esf *esf,
 	esf->r13 = ctx->r12_r13[1];
 	esf->r14 = ctx->r14_r15[0];
 	esf->r15 = ctx->r14_r15[1];
-#ifdef CONFIG_DEBUG_COREDUMP
-	/* Only fault events have r16-r27 in the frame. */
-	if (event_type <= HEXAGON_EVENT_DEBUG) {
+#if defined(CONFIG_DEBUG_COREDUMP) || defined(CONFIG_GDBSTUB)
+	/* Fault events, or all events with the GDB stub, have r16-r27. */
+	if (IS_ENABLED(CONFIG_GDBSTUB) || (event_type <= HEXAGON_EVENT_DEBUG)) {
 		esf->r16 = ctx->r16_r27[0];
 		esf->r17 = ctx->r16_r27[1];
 		esf->r18 = ctx->r16_r27[2];

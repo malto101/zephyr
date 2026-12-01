@@ -1,0 +1,68 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef ZEPHYR_INCLUDE_ARCH_HEXAGON_GDBSTUB_H_
+#define ZEPHYR_INCLUDE_ARCH_HEXAGON_GDBSTUB_H_
+
+#ifndef _ASMLANGUAGE
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/** trap0 immediate used for software breakpoints, as lldb does. */
+#define HEXAGON_GDB_BREAK_CAUSE 0xdbU
+
+/** trap0(#0xdb) as a single-instruction packet. */
+#define HEXAGON_GDB_BREAK_INSN 0x5400db0cU
+
+/*
+ * Register file: r0-r31 and pc as in the coredump, then the control
+ * registers kept in the event context.
+ */
+enum hexagon_gdb_reg {
+	HEXAGON_GDB_R0 = 0,
+	HEXAGON_GDB_R16 = 16,
+	HEXAGON_GDB_R27 = 27,
+	HEXAGON_GDB_R28 = 28,
+	HEXAGON_GDB_SP = 29,
+	HEXAGON_GDB_FP = 30,
+	HEXAGON_GDB_LR = 31,
+	HEXAGON_GDB_PC = 32,
+	HEXAGON_GDB_P3_0,
+	HEXAGON_GDB_SA0,
+	HEXAGON_GDB_LC0,
+	HEXAGON_GDB_SA1,
+	HEXAGON_GDB_LC1,
+	HEXAGON_GDB_M0,
+	HEXAGON_GDB_M1,
+	HEXAGON_GDB_USR,
+	HEXAGON_GDB_UGP,
+	HEXAGON_GDB_GP,
+	HEXAGON_GDB_NUM_REGS
+};
+
+struct gdb_ctx {
+	/** GDB signal number of the stop */
+	unsigned int exception;
+	/** Registers, indexed by enum hexagon_gdb_reg */
+	uint32_t regs[HEXAGON_GDB_NUM_REGS];
+};
+
+struct event_context;
+
+/**
+ * @brief Enter the GDB stub from a trap0 event.
+ *
+ * @param ctx Event context of the trap.
+ *
+ * @retval true The trap was a breakpoint and was handled.
+ * @retval false The trap was not a breakpoint.
+ */
+bool z_hexagon_gdb_trap(struct event_context *ctx);
+
+#endif /* _ASMLANGUAGE */
+
+#endif /* ZEPHYR_INCLUDE_ARCH_HEXAGON_GDBSTUB_H_ */
