@@ -55,6 +55,12 @@
 #define EVENT_CTX_R24_R25   0x98
 #define EVENT_CTX_R26_R27   0xA0
 #define EVENT_CTX_SIZE      0xA8  /* 8-byte aligned */
+/* Highest event number that saves r16-r27: fault events, or all for GDB. */
+#ifdef CONFIG_GDBSTUB
+#define EVENT_CALLEE_SAVE_MAX HEXAGON_EVENT_INTERRUPT
+#else
+#define EVENT_CALLEE_SAVE_MAX HEXAGON_EVENT_DEBUG
+#endif
 #else
 #define EVENT_CTX_SIZE      0x78  /* 8-byte aligned */
 #endif
@@ -162,10 +168,10 @@ GDATA(_kernel)
 	memw(r29+#EVENT_CTX_R28) = r28
 
 #ifdef CONFIG_HEXAGON_EVENT_SAVE_CALLEE_REGS
-.if \event_num <= HEXAGON_EVENT_DEBUG
+.if \event_num <= EVENT_CALLEE_SAVE_MAX
 	/*
-	 * For the coredump or fault dump. C handlers preserve them, so
-	 * EVENT_EXIT has nothing to restore.
+	 * The coredump and the GDB stub want r16-r27 too. C handlers
+	 * preserve them, so EVENT_EXIT has nothing to restore.
 	 */
 	{
 		memd(r29+#EVENT_CTX_R16_R17) = r17:16

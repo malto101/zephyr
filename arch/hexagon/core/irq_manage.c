@@ -41,6 +41,13 @@ void z_hexagon_event_handler(unsigned int event_num, struct event_context *ctx)
 	_hexagon_user_mode_active = 0;
 #endif
 
+#ifdef CONFIG_GDBSTUB
+	/* Breakpoints run the stub with interrupts still disabled. */
+	if ((event_num == HEXAGON_EVENT_TRAP0) && z_hexagon_gdb_trap(ctx)) {
+		return;
+	}
+#endif
+
 	/*
 	 * Re-enable guest interrupts for syscall handling: H2 disables IE on
 	 * event entry, but kernel syscall code expects arch_irq_lock() to

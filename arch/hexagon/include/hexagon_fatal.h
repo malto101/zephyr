@@ -17,6 +17,9 @@ FUNC_NORETURN void z_hexagon_fatal_error_ctx(unsigned int reason,
 					      unsigned int event_type,
 					      const struct event_context *ctx);
 
+void z_hexagon_esf_from_ctx(struct arch_esf *esf, unsigned int event_type,
+			    const struct event_context *ctx);
+
 bool z_hexagon_event_frame_fp_get(const struct event_context *ctx,
 					   uint32_t *fp);
 
