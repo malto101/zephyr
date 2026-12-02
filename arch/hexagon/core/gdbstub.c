@@ -1128,6 +1128,20 @@ bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx)
 	return resume_sig == 0U;
 }
 
+#ifdef CONFIG_GDBSTUB_INTERRUPT
+struct event_context *z_hexagon_gdb_irq_ctx;
+
+/* Interrupts run with IE clear, so the stub is not entered again. */
+void arch_gdb_interrupt(void)
+{
+	struct event_context *ctx = z_hexagon_gdb_irq_ctx;
+
+	if ((ctx != NULL) && !in_stub) {
+		gdb_enter(ctx, ctx->gelr, GDB_EXCEPTION_INTERRUPT);
+	}
+}
+#endif
+
 void z_hexagon_gdb_abort(unsigned int reason)
 {
 	register uint32_t r0 __asm__("r0") = reason;
