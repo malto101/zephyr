@@ -263,6 +263,10 @@ FUNC_NORETURN void z_hexagon_fatal_error(unsigned int reason)
 	/* Our allocframe holds the caller's fp and lr, with its sp just above. */
 	const uint32_t *frame = __builtin_frame_address(0);
 
+#ifdef CONFIG_GDBSTUB
+	z_hexagon_gdb_abort(reason);
+#endif
+
 	z_hexagon_get_current_esf(&esf);
 	esf.r31_lr = (uint32_t)(uintptr_t)__builtin_return_address(0);
 	/*
@@ -314,6 +318,10 @@ FUNC_NORETURN void z_do_kernel_oops(const struct arch_esf *esf)
 FUNC_NORETURN void z_arch_except(unsigned int reason)
 {
 	struct arch_esf esf;
+
+#ifdef CONFIG_GDBSTUB
+	z_hexagon_gdb_abort(reason);
+#endif
 
 	z_hexagon_get_current_esf(&esf);
 	z_fatal_error(reason, &esf);

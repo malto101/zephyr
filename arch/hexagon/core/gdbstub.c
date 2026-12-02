@@ -50,6 +50,21 @@ static bool step_pending;
 static uint32_t step_saved_ie;
 /* Stopped in user mode, where SP is the user SP in GOSP */
 static bool stop_user;
+/* Signal the debugger resumed with, 0 if none */
+static uint8_t resume_sig;
+
+/* HVM general exception causes, GSR.CAUSE */
+#define CAUSE_BUS_ERROR      0x01U
+#define CAUSE_EXEC_PROT      0x11U
+#define CAUSE_USER_EXEC      0x14U
+#define CAUSE_INVALID_PACKET 0x15U
+#define CAUSE_PRIVILEGE      0x1bU
+#define CAUSE_MISALIGNED_PC  0x1cU
+#define CAUSE_MISALIGNED_LD  0x20U
+#define CAUSE_MISALIGNED_ST  0x21U
+#define CAUSE_READ_PROT      0x22U
+#define CAUSE_USER_STORE     0x25U
+#define CAUSE_STACK_LIMIT    0x27U
 
 const struct gdb_mem_region gdb_mem_region_array[] = {
 	{
@@ -422,31 +437,17 @@ static void regs_to_ctx(struct event_context *ctx)
 	__asm__ volatile("cs1 = %0" : : "r"(regs[HEXAGON_GDB_CS1]));
 }
 
-bool z_hexagon_gdb_trap(struct event_context *ctx)
+/* Report the stop at pc with signal sig, and resume as the debugger says. */
+static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 {
-	uint32_t pc = ctx->gelr;
-	uint32_t trap_pc = pc - sizeof(uint32_t);
-
-	if ((ctx->gsr & GSR_CAUSE_MASK) != HEXAGON_GDB_BREAK_CAUSE) {
-		return false;
-	}
-
-	/*
-	 * Stopped at a breakpoint: report its address and resume there once
-	 * it is removed. Other trap0(#0xdb) resume after the trap.
-	 */
-	if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), trap_pc) != NULL) ||
-	    (bp_find(step_bps, step_bp_count, trap_pc) != NULL)) {
-		pc = trap_pc;
-	}
-
 	step_remove();
 	ctx->gsr |= step_saved_ie;
 	step_saved_ie = 0U;
 	regs_from_ctx(ctx, pc);
 
-	debug_ctx.exception = GDB_EXCEPTION_BREAKPOINT;
+	debug_ctx.exception = sig;
 	step_pending = false;
+	resume_sig = 0U;
 	(void)z_gdb_main_loop(&debug_ctx);
 
 	regs_to_ctx(ctx);
@@ -461,8 +462,155 @@ bool z_hexagon_gdb_trap(struct event_context *ctx)
 		step_saved_ie = ctx->gsr & GSR_IE;
 		ctx->gsr &= ~GSR_IE;
 	}
+}
+
+bool z_hexagon_gdb_trap(struct event_context *ctx)
+{
+	uint32_t cause = ctx->gsr & GSR_CAUSE_MASK;
+	uint32_t pc = ctx->gelr;
+	uint32_t trap_pc = pc - sizeof(uint32_t);
+
+	if (cause == HEXAGON_GDB_ABORT_CAUSE) {
+		gdb_enter(ctx, pc, GDB_EXCEPTION_ABORT);
+		return true;
+	}
+
+	if (cause != HEXAGON_GDB_BREAK_CAUSE) {
+		return false;
+	}
+
+	/*
+	 * Stopped at a breakpoint: report its address and resume there once
+	 * it is removed. Other trap0(#0xdb) resume after the trap.
+	 */
+	if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), trap_pc) != NULL) ||
+	    (bp_find(step_bps, step_bp_count, trap_pc) != NULL)) {
+		pc = trap_pc;
+	}
+
+	gdb_enter(ctx, pc, GDB_EXCEPTION_BREAKPOINT);
 
 	return true;
+}
+
+static unsigned int fault_signal(unsigned int event_num, uint32_t cause)
+{
+	if (event_num == HEXAGON_EVENT_MACHINE_CHECK) {
+		return GDB_EXCEPTION_MEMORY_FAULT;
+	}
+
+	if (event_num == HEXAGON_EVENT_DEBUG) {
+		return GDB_EXCEPTION_BREAKPOINT;
+	}
+
+	switch (cause) {
+	case CAUSE_BUS_ERROR:
+	case CAUSE_MISALIGNED_PC:
+	case CAUSE_MISALIGNED_LD:
+	case CAUSE_MISALIGNED_ST:
+		return GDB_EXCEPTION_MEMORY_FAULT;
+	case CAUSE_EXEC_PROT:
+	case CAUSE_USER_EXEC:
+	case CAUSE_STACK_LIMIT:
+		return GDB_EXCEPTION_INVALID_MEMORY;
+	default:
+		break;
+	}
+
+	if ((cause >= CAUSE_READ_PROT) && (cause <= CAUSE_USER_STORE)) {
+		return GDB_EXCEPTION_INVALID_MEMORY;
+	}
+
+	/* Invalid packet, privilege and unknown causes */
+	return GDB_EXCEPTION_INVALID_INSTRUCTION;
+}
+
+bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx)
+{
+	if (!z_gdb_attached()) {
+		return false;
+	}
+
+	/* GELR is the faulting packet, so resuming retries it. */
+	gdb_enter(ctx, ctx->gelr, fault_signal(event_num, ctx->gsr & GSR_CAUSE_MASK));
+
+	return resume_sig == 0U;
+}
+
+void z_hexagon_gdb_abort(unsigned int reason)
+{
+	register uint32_t r0 __asm__("r0") = reason;
+
+	if (z_gdb_attached()) {
+		__asm__ volatile("trap0(#0xdc)" : : "r"(r0) : "memory");
+	}
+}
+
+size_t arch_gdb_stop_info(struct gdb_ctx *ctx, char *buf, size_t buflen)
+{
+	char desc[48];
+	size_t n;
+	int len;
+
+	const char *sig;
+
+	switch (ctx->exception) {
+	case GDB_EXCEPTION_INVALID_INSTRUCTION:
+		sig = "SIGILL";
+		break;
+	case GDB_EXCEPTION_MEMORY_FAULT:
+		sig = "SIGBUS";
+		break;
+	case GDB_EXCEPTION_INVALID_MEMORY:
+		sig = "SIGSEGV";
+		break;
+	case GDB_EXCEPTION_ABORT:
+		len = snprintf(desc, sizeof(desc), "SIGABRT: fatal error %u",
+			       ctx->regs[HEXAGON_GDB_R0]);
+		sig = NULL;
+		break;
+	default:
+		return 0;
+	}
+
+	if (sig != NULL) {
+		len = snprintf(desc, sizeof(desc), "%s: cause 0x%02x, badva 0x%08x", sig,
+			       ctx->regs[HEXAGON_GDB_GSR] & GSR_CAUSE_MASK,
+			       ctx->regs[HEXAGON_GDB_BADVA]);
+	}
+
+	if ((len < 0) || ((size_t)len >= sizeof(desc)) ||
+	    (buflen < (sizeof("description:;") + (2U * (size_t)len)))) {
+		return 0;
+	}
+
+	n = (size_t)snprintf(buf, buflen, "description:");
+	n += bin2hex((const uint8_t *)desc, (size_t)len, buf + n, buflen - n);
+	buf[n] = ';';
+
+	return n + 1U;
+}
+
+void arch_gdb_resume_signal(struct gdb_ctx *ctx, uint8_t sig)
+{
+	ARG_UNUSED(ctx);
+
+	resume_sig = sig;
+}
+
+void arch_gdb_detach(void)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(breakpoints); i++) {
+		if (breakpoints[i].addr != 0U) {
+			insn_restore(&breakpoints[i]);
+			breakpoints[i].addr = 0U;
+		}
+	}
+}
+
+void arch_gdb_kill(void)
+{
+	hexagon_vm_stop(VM_STOP_POWEROFF);
 }
 
 void arch_gdb_init(void)

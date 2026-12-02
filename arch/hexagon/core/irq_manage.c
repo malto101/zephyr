@@ -65,6 +65,13 @@ void z_hexagon_event_handler(unsigned int event_num, struct event_context *ctx)
 #endif
 	}
 
+#ifdef CONFIG_GDBSTUB
+	/* Faults stop for an attached debugger, which may retry them. */
+	if ((event_num <= HEXAGON_EVENT_DEBUG) && z_hexagon_gdb_fault(event_num, ctx)) {
+		return;
+	}
+#endif
+
 	switch (event_num) {
 	case HEXAGON_EVENT_MACHINE_CHECK:
 		z_hexagon_fatal_error_ctx(K_ERR_CPU_EXCEPTION, event_num, ctx);
