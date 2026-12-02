@@ -19,8 +19,8 @@
 #define HEXAGON_GDB_BREAK_INSN 0x5400db0cU
 
 /*
- * Register file: r0-r31 and pc as in the coredump, then the control
- * registers kept in the event context.
+ * Register file: r0-r31 and pc as in the coredump, the control registers,
+ * then the guest registers of the event.
  */
 enum hexagon_gdb_reg {
 	HEXAGON_GDB_R0 = 0,
@@ -41,6 +41,20 @@ enum hexagon_gdb_reg {
 	HEXAGON_GDB_USR,
 	HEXAGON_GDB_UGP,
 	HEXAGON_GDB_GP,
+	HEXAGON_GDB_CS0,
+	HEXAGON_GDB_CS1,
+	HEXAGON_GDB_UPCYCLELO,
+	HEXAGON_GDB_UPCYCLEHI,
+	HEXAGON_GDB_FRAMELIMIT,
+	HEXAGON_GDB_FRAMEKEY,
+	HEXAGON_GDB_PKTCOUNTLO,
+	HEXAGON_GDB_PKTCOUNTHI,
+	HEXAGON_GDB_UTIMERLO,
+	HEXAGON_GDB_UTIMERHI,
+	HEXAGON_GDB_GELR,
+	HEXAGON_GDB_GSR,
+	HEXAGON_GDB_GOSP,
+	HEXAGON_GDB_BADVA,
 	HEXAGON_GDB_NUM_REGS
 };
 
