@@ -53,11 +53,13 @@
 #define EVENT_CTX_R22_R23   0x90
 #define EVENT_CTX_R24_R25   0x98
 #define EVENT_CTX_R26_R27   0xA0
-#define EVENT_CTX_SIZE      0xA8  /* 8-byte aligned */
 /* Highest event number that saves r16-r27: fault events, or all for GDB. */
 #ifdef CONFIG_GDBSTUB
+#define EVENT_CTX_SP        0xA8
+#define EVENT_CTX_SIZE      0xB0  /* 8-byte aligned */
 #define EVENT_CALLEE_SAVE_MAX 7
 #else
+#define EVENT_CTX_SIZE      0xA8  /* 8-byte aligned */
 #define EVENT_CALLEE_SAVE_MAX 3
 #endif
 #else
@@ -165,6 +167,12 @@ GDATA(_kernel)
 
 	/* Save r28 (caller-saved, not part of r0-r15 register pairs) */
 	memw(r29+#EVENT_CTX_R28) = r28
+
+#ifdef CONFIG_GDBSTUB
+	/* SP before the event, which the GDB stub may change */
+	r0 = add(r30, #8)
+	memw(r29+#EVENT_CTX_SP) = r0
+#endif
 
 #if defined(CONFIG_DEBUG_COREDUMP) || defined(CONFIG_GDBSTUB)
 .if \event_num <= EVENT_CALLEE_SAVE_MAX
@@ -357,6 +365,22 @@ _event_restore_\event_id:
 	/* Restore r28 */
 	r28 = memw(r29+#EVENT_CTX_R28)
 
+#ifdef CONFIG_GDBSTUB
+	/* The GDB stub may have changed r16-r27. */
+	{
+		r17:16 = memd(r29+#EVENT_CTX_R16_R17)
+		r19:18 = memd(r29+#EVENT_CTX_R18_R19)
+	}
+	{
+		r21:20 = memd(r29+#EVENT_CTX_R20_R21)
+		r23:22 = memd(r29+#EVENT_CTX_R22_R23)
+	}
+	{
+		r25:24 = memd(r29+#EVENT_CTX_R24_R25)
+		r27:26 = memd(r29+#EVENT_CTX_R26_R27)
+	}
+#endif
+
 	/* Restore hardware loop, modifier, and USR registers */
 	r0 = memw(r29+#EVENT_CTX_SA0)
 	sa0 = r0
@@ -415,7 +439,11 @@ _event_restore_\event_id:
 	/* Pop the event frame (deallocframe, minus FRAMEKEY decoding) */
 	{
 		r31:30 = memd(r30+#0)
+#ifdef CONFIG_GDBSTUB
+		r29 = memw(r29+#EVENT_CTX_SP)
+#else
 		r29 = add(r30, #8)
+#endif
 	}
 
 	/* Return to interrupted context via HVM vmrte */
