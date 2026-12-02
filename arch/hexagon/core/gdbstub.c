@@ -6,9 +6,11 @@
 
 /*
  * Breakpoints are trap0(#0xdb), which HVM delivers as a trap0 event with
- * the immediate in GSR.CAUSE and GELR at the next packet. HVM has no
- * single-step for guests, so 's' places temporary breakpoints at every
- * address the current packet can continue to.
+ * the immediate in GSR.CAUSE and GELR at the next packet. 's' returns
+ * to the packet with GSR.SS set, and HVM raises a debug event once it
+ * commits. A packet that traps would stop one packet late, so it is
+ * stepped by placing temporary breakpoints at every address it can
+ * continue to, as are all packets without HEXAGON_GDBSTUB_HW_STEP.
  *
  * Breakpoints are removed while the stub runs, so memory reads show the
  * original code, and put back on resume. One at the resume PC is stepped
@@ -31,6 +33,7 @@
 #endif
 
 #define GSR_CAUSE_MASK 0xffU
+#define GSR_SS         BIT(29)
 #define GSR_IE         BIT(30)
 #define GSR_UM         BIT(31)
 
@@ -61,6 +64,8 @@ static struct hexagon_gdb_bp step_bps[MAX_STEP_TARGETS];
 static size_t step_bp_count;
 static bool step_pending;
 static uint32_t step_saved_ie;
+/* The step in progress uses GSR.SS */
+static bool step_hw;
 /* Stopped in user mode, where SP is the user SP in GOSP */
 static bool stop_user;
 /* Signal the debugger resumed with, 0 if none */
@@ -808,6 +813,42 @@ static void step_remove(void)
 	}
 }
 
+/*
+ * Step the packet at pc with interrupts masked, so the next stop is not
+ * in an ISR. Packets that trap may read or change IE, so they run
+ * unmasked, as does any step that might not stop again. Returns true if
+ * the step can stop.
+ */
+static bool step_arm(struct event_context *ctx, uint32_t pc)
+{
+	bool traps = packet_traps(pc);
+	bool stops;
+
+	if (IS_ENABLED(CONFIG_HEXAGON_GDBSTUB_HW_STEP) && !traps) {
+		ctx->gsr |= GSR_SS;
+		step_hw = true;
+		stops = true;
+	} else {
+		stops = step_insert(pc);
+	}
+
+	if (stops && !traps) {
+		step_saved_ie = ctx->gsr & GSR_IE;
+		ctx->gsr &= ~GSR_IE;
+	}
+
+	return step_hw || (step_bp_count > 0U);
+}
+
+static void step_disarm(struct event_context *ctx)
+{
+	step_remove();
+	ctx->gsr = (ctx->gsr & ~GSR_SS) | step_saved_ie;
+	step_saved_ie = 0U;
+	step_hw = false;
+	step_silent = false;
+}
+
 /* Registers saved in an event context */
 static void ctx_to_regs(uint32_t *regs, const struct event_context *ctx, uint32_t pc)
 {
@@ -959,11 +1000,8 @@ static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 	in_stub = true;
 	watch_uninstall();
 	text_set_writable(true);
-	step_remove();
+	step_disarm(ctx);
 	bps_remove();
-	step_silent = false;
-	ctx->gsr |= step_saved_ie;
-	step_saved_ie = 0U;
 	regs_from_ctx(ctx, pc);
 
 	debug_ctx.exception = sig;
@@ -975,19 +1013,12 @@ static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 	pc = debug_ctx.regs[HEXAGON_GDB_PC];
 
 	/*
-	 * Step with interrupts masked so the next stop is not in an ISR.
-	 * Packets that trap may read or change IE, so they run unmasked,
-	 * as does any step that might not stop again. Continuing from a
-	 * breakpoint, or from the access of a watchpoint, steps over it first.
+	 * Continuing from a breakpoint, or from the access of a watchpoint,
+	 * steps over it first.
 	 */
 	watch_defer = (stop_wp != NULL) && (pc == stop_pc);
 	if (step_pending || bp_site(pc) || watch_defer) {
-		if (step_insert(pc) && !packet_traps(pc)) {
-			step_saved_ie = ctx->gsr & GSR_IE;
-			ctx->gsr &= ~GSR_IE;
-		}
-
-		step_silent = !step_pending && (step_bp_count > 0U);
+		step_silent = step_arm(ctx, pc) && !step_pending;
 	}
 
 	bps_insert(pc);
@@ -1002,10 +1033,7 @@ static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 static void step_over_done(struct event_context *ctx, uint32_t pc)
 {
 	text_set_writable(true);
-	step_remove();
-	ctx->gsr |= step_saved_ie;
-	step_saved_ie = 0U;
-	step_silent = false;
+	step_disarm(ctx);
 	bps_insert(0U);
 	text_set_writable(false);
 	watch_install();
@@ -1019,12 +1047,7 @@ static void watch_step_over(struct event_context *ctx)
 
 	watch_uninstall();
 	text_set_writable(true);
-	if (step_insert(pc) && !packet_traps(pc)) {
-		step_saved_ie = ctx->gsr & GSR_IE;
-		ctx->gsr &= ~GSR_IE;
-	}
-
-	step_silent = step_bp_count > 0U;
+	step_silent = step_arm(ctx, pc);
 	text_set_writable(false);
 }
 
@@ -1104,6 +1127,12 @@ bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx)
 
 	if (!z_gdb_attached() || in_stub) {
 		return false;
+	}
+
+	/* GELR is the next packet */
+	if ((event_num == HEXAGON_EVENT_DEBUG) && step_hw && step_silent) {
+		step_over_done(ctx, ctx->gelr);
+		return true;
 	}
 
 	if (watch_installed && (event_num == HEXAGON_EVENT_GENERAL_EXCEPTION) &&
