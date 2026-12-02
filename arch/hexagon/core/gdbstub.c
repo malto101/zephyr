@@ -23,6 +23,7 @@
 #include <event_context.h>
 
 #define GSR_IE         BIT(HEXAGON_VM_GSR_IE_BIT)
+#define GSR_UM         BIT(31)
 
 /* Packet parse bits, 15:14 of each instruction word */
 #define PARSE_BITS(w)  (((w) >> 14) & 0x3U)
@@ -47,6 +48,8 @@ static struct hexagon_gdb_bp step_bps[MAX_STEP_TARGETS];
 static size_t step_bp_count;
 static bool step_pending;
 static uint32_t step_saved_ie;
+/* Stopped in user mode, where SP is the user SP in GOSP */
+static bool stop_user;
 
 const struct gdb_mem_region gdb_mem_region_array[] = {
 	{
@@ -62,11 +65,16 @@ const size_t gdb_mem_num_regions = ARRAY_SIZE(gdb_mem_region_array);
 BUILD_ASSERT(offsetof(struct arch_esf, pc) == (HEXAGON_GDB_PC * sizeof(uint32_t)),
 	     "arch_esf must start with r0-r31");
 
-/* EVENT_EXIT restores r0-r15, r28, r31 and the event context control registers. */
+/* EVENT_EXIT restores all registers but the user SP, which HVM keeps in GOSP. */
 static bool reg_writable(uint32_t regno)
 {
-	return (regno < HEXAGON_GDB_R16) || (regno == HEXAGON_GDB_R28) ||
-	       ((regno >= HEXAGON_GDB_LR) && (regno <= HEXAGON_GDB_USR));
+	return (regno < HEXAGON_GDB_NUM_REGS) && !((regno == HEXAGON_GDB_SP) && stop_user);
+}
+
+/* FP and LR as pushed by EVENT_ENTRY, and popped by EVENT_EXIT */
+static uint32_t *event_frame(struct event_context *ctx)
+{
+	return (uint32_t *)((uint8_t *)ctx + EVENT_CTX_SIZE);
 }
 
 static bool insn_patch(uint32_t addr, uint32_t *orig)
@@ -342,6 +350,9 @@ static void regs_from_ctx(const struct event_context *ctx, uint32_t pc)
 	z_hexagon_esf_from_ctx(&esf, HEXAGON_EVENT_TRAP0, ctx);
 	memcpy(regs, &esf, HEXAGON_GDB_PC * sizeof(uint32_t));
 
+	stop_user = (ctx->gsr & GSR_UM) != 0U;
+	regs[HEXAGON_GDB_SP] = stop_user ? ctx->gosp : ctx->sp;
+	regs[HEXAGON_GDB_FP] = event_frame((struct event_context *)ctx)[0];
 	regs[HEXAGON_GDB_PC] = pc;
 	regs[HEXAGON_GDB_P3_0] = ctx->pred_regs;
 	regs[HEXAGON_GDB_SA0] = ctx->sa0;
@@ -366,7 +377,13 @@ static void regs_to_ctx(struct event_context *ctx)
 		pair[1] = regs[(i * 2U) + 1U];
 	}
 
+	memcpy(ctx->r16_r27, &regs[HEXAGON_GDB_R16], sizeof(ctx->r16_r27));
 	ctx->r28 = regs[HEXAGON_GDB_R28];
+	if (!stop_user) {
+		ctx->sp = regs[HEXAGON_GDB_SP];
+	}
+	event_frame(ctx)[0] = regs[HEXAGON_GDB_FP];
+	event_frame(ctx)[1] = regs[HEXAGON_GDB_LR];
 	ctx->link_reg = regs[HEXAGON_GDB_LR];
 	ctx->gelr = regs[HEXAGON_GDB_PC];
 	ctx->pred_regs = regs[HEXAGON_GDB_P3_0];
@@ -377,6 +394,8 @@ static void regs_to_ctx(struct event_context *ctx)
 	ctx->m0 = regs[HEXAGON_GDB_M0];
 	ctx->m1 = regs[HEXAGON_GDB_M1];
 	ctx->usr = regs[HEXAGON_GDB_USR];
+	__asm__ volatile("ugp = %0" : : "r"(regs[HEXAGON_GDB_UGP]));
+	__asm__ volatile("gp = %0" : : "r"(regs[HEXAGON_GDB_GP]));
 }
 
 bool z_hexagon_gdb_trap(struct event_context *ctx)
