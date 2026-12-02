@@ -50,6 +50,21 @@ static bool step_pending;
 static uint32_t step_saved_ie;
 /* Stopped in user mode, where SP is the user SP in GOSP */
 static bool stop_user;
+/* The stub is set up, so a debugger is attached or waited for. */
+static bool stub_ready;
+
+/* HVM general exception causes, GSR.CAUSE */
+#define CAUSE_BUS_ERROR      0x01U
+#define CAUSE_EXEC_PROT      0x11U
+#define CAUSE_USER_EXEC      0x14U
+#define CAUSE_INVALID_PACKET 0x15U
+#define CAUSE_PRIVILEGE      0x1bU
+#define CAUSE_MISALIGNED_PC  0x1cU
+#define CAUSE_MISALIGNED_LD  0x20U
+#define CAUSE_MISALIGNED_ST  0x21U
+#define CAUSE_READ_PROT      0x22U
+#define CAUSE_USER_STORE     0x25U
+#define CAUSE_STACK_LIMIT    0x27U
 
 const struct gdb_mem_region gdb_mem_region_array[] = {
 	{
@@ -422,30 +437,15 @@ static void regs_to_ctx(struct event_context *ctx)
 	__asm__ volatile("cs1 = %0" : : "r"(regs[HEXAGON_GDB_CS1]));
 }
 
-bool z_hexagon_gdb_trap(struct event_context *ctx)
+/* Report the stop at pc with signal sig, and resume as the debugger says. */
+static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 {
-	uint32_t pc = ctx->gelr;
-	uint32_t trap_pc = pc - sizeof(uint32_t);
-
-	if ((ctx->gsr & GSR_CAUSE_MASK) != HEXAGON_GDB_BREAK_CAUSE) {
-		return false;
-	}
-
-	/*
-	 * Stopped at a breakpoint: report its address and resume there once
-	 * it is removed. Other trap0(#0xdb) resume after the trap.
-	 */
-	if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), trap_pc) != NULL) ||
-	    (bp_find(step_bps, step_bp_count, trap_pc) != NULL)) {
-		pc = trap_pc;
-	}
-
 	step_remove();
 	ctx->gsr |= step_saved_ie;
 	step_saved_ie = 0U;
 	regs_from_ctx(ctx, pc);
 
-	debug_ctx.exception = GDB_EXCEPTION_BREAKPOINT;
+	debug_ctx.exception = sig;
 	step_pending = false;
 	(void)z_gdb_main_loop(&debug_ctx);
 
@@ -461,12 +461,100 @@ bool z_hexagon_gdb_trap(struct event_context *ctx)
 		step_saved_ie = ctx->gsr & GSR_IE;
 		ctx->gsr &= ~GSR_IE;
 	}
+}
+
+bool z_hexagon_gdb_trap(struct event_context *ctx)
+{
+	uint32_t cause = ctx->gsr & GSR_CAUSE_MASK;
+	uint32_t pc = ctx->gelr;
+	uint32_t trap_pc = pc - sizeof(uint32_t);
+
+	if (cause == HEXAGON_GDB_ABORT_CAUSE) {
+		gdb_enter(ctx, pc, HEXAGON_GDB_SIGABRT);
+		return true;
+	}
+
+	if (cause != HEXAGON_GDB_BREAK_CAUSE) {
+		return false;
+	}
+
+	/*
+	 * Stopped at a breakpoint: report its address and resume there once
+	 * it is removed. Other trap0(#0xdb) resume after the trap.
+	 */
+	if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), trap_pc) != NULL) ||
+	    (bp_find(step_bps, step_bp_count, trap_pc) != NULL)) {
+		pc = trap_pc;
+	}
+
+	gdb_enter(ctx, pc, GDB_EXCEPTION_BREAKPOINT);
 
 	return true;
 }
 
+static unsigned int fault_signal(unsigned int event_num, uint32_t cause)
+{
+	if (event_num == HEXAGON_EVENT_MACHINE_CHECK) {
+		return GDB_EXCEPTION_MEMORY_FAULT;
+	}
+
+	if (event_num == HEXAGON_EVENT_DEBUG) {
+		return GDB_EXCEPTION_BREAKPOINT;
+	}
+
+	switch (cause) {
+	case CAUSE_BUS_ERROR:
+	case CAUSE_MISALIGNED_PC:
+	case CAUSE_MISALIGNED_LD:
+	case CAUSE_MISALIGNED_ST:
+		return GDB_EXCEPTION_MEMORY_FAULT;
+	case CAUSE_EXEC_PROT:
+	case CAUSE_USER_EXEC:
+	case CAUSE_STACK_LIMIT:
+		return GDB_EXCEPTION_INVALID_MEMORY;
+	default:
+		break;
+	}
+
+	if ((cause >= CAUSE_READ_PROT) && (cause <= CAUSE_USER_STORE)) {
+		return GDB_EXCEPTION_INVALID_MEMORY;
+	}
+
+	/* Invalid packet, privilege and unknown causes */
+	return GDB_EXCEPTION_INVALID_INSTRUCTION;
+}
+
+/* Stop at a fault. Resuming at the faulting packet takes the fatal path. */
+static bool fault_stop(struct event_context *ctx, unsigned int sig)
+{
+	uint32_t pc = ctx->gelr;
+
+	gdb_enter(ctx, pc, sig);
+
+	return (sig == GDB_EXCEPTION_BREAKPOINT) || (ctx->gelr != pc);
+}
+
+bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx)
+{
+	if (!stub_ready) {
+		return false;
+	}
+
+	return fault_stop(ctx, fault_signal(event_num, ctx->gsr & GSR_CAUSE_MASK));
+}
+
+void z_hexagon_gdb_abort(unsigned int reason)
+{
+	register uint32_t r0 __asm__("r0") = reason;
+
+	if (stub_ready) {
+		__asm__ volatile("trap0(#0xdc)" : : "r"(r0) : "memory");
+	}
+}
+
 void arch_gdb_init(void)
 {
+	stub_ready = true;
 	__asm__ volatile("trap0(#0xdb)" ::: "memory");
 }
 
