@@ -9,6 +9,10 @@
  * the immediate in GSR.CAUSE and GELR at the next packet. HVM has no
  * single-step for guests, so 's' places temporary breakpoints at every
  * address the current packet can continue to.
+ *
+ * Breakpoints are removed while the stub runs, so memory reads show the
+ * original code, and put back on resume. One at the resume PC is stepped
+ * over first. A breakpoint inside a packet patches the packet start.
  */
 
 #include <stdio.h>
@@ -21,6 +25,9 @@
 #include <hexagon_vm.h>
 #include <hexagon_fatal.h>
 #include <event_context.h>
+#ifdef CONFIG_HEXAGON_MMU
+#include <hexagon_mmu.h>
+#endif
 
 #define GSR_CAUSE_MASK 0xffU
 #define GSR_IE         BIT(30)
@@ -39,8 +46,12 @@
 #define MAX_STEP_TARGETS 8U
 
 struct hexagon_gdb_bp {
+	/* Requested address */
 	uint32_t addr;
+	/* Patched word: the start of the packet holding addr */
+	uint32_t patch;
 	uint32_t insn;
+	bool inserted;
 };
 
 static struct gdb_ctx debug_ctx;
@@ -53,6 +64,10 @@ static uint32_t step_saved_ie;
 static bool stop_user;
 /* Signal the debugger resumed with, 0 if none */
 static uint8_t resume_sig;
+/* The step in progress steps over a breakpoint, not for the debugger. */
+static bool step_silent;
+/* The stub is running: faults in it are fatal. */
+static bool in_stub;
 
 /* HVM general exception causes, GSR.CAUSE */
 #define CAUSE_BUS_ERROR      0x01U
@@ -100,12 +115,44 @@ static uint32_t *event_frame(struct event_context *ctx)
 	return (uint32_t *)((uint8_t *)ctx + EVENT_CTX_SIZE);
 }
 
+static bool is_text(uint32_t addr)
+{
+	return (addr >= (uintptr_t)__text_region_start) &&
+	       (addr < (uintptr_t)__text_region_end) && ((addr & 0x3U) == 0U);
+}
+
+/* Start of the packet holding the text word at addr */
+static uint32_t packet_start(uint32_t addr)
+{
+	uint32_t start = addr;
+
+	for (size_t i = 1; i < MAX_PACKET_WORDS; i++) {
+		uint32_t prev = start - sizeof(uint32_t);
+		uint32_t w;
+
+		if (!is_text(prev)) {
+			break;
+		}
+
+		/* The previous word ends a packet, or is part of this one. */
+		w = *(volatile uint32_t *)prev;
+		if ((PARSE_BITS(w) == PARSE_PKT_END) || (PARSE_BITS(w) == PARSE_DUPLEX)) {
+			break;
+		}
+
+		start = prev;
+	}
+
+	return start;
+}
+
 static bool insn_patch(uint32_t addr, uint32_t *orig)
 {
 	volatile uint32_t *p = (volatile uint32_t *)addr;
 	uint8_t align;
 
-	if (((addr & 0x3U) != 0U) || !gdb_mem_can_write(addr, sizeof(uint32_t), &align)) {
+	if (((addr & 0x3U) != 0U) ||
+	    (!is_text(addr) && !gdb_mem_can_write(addr, sizeof(uint32_t), &align))) {
 		return false;
 	}
 
@@ -118,8 +165,86 @@ static bool insn_patch(uint32_t addr, uint32_t *orig)
 
 static void insn_restore(const struct hexagon_gdb_bp *bp)
 {
-	*(volatile uint32_t *)bp->addr = bp->insn;
-	(void)hexagon_vm_cache_idsync(bp->addr, sizeof(uint32_t));
+	*(volatile uint32_t *)bp->patch = bp->insn;
+	(void)hexagon_vm_cache_idsync(bp->patch, sizeof(uint32_t));
+}
+
+#ifdef CONFIG_HEXAGON_MMU
+/* The kernel map has text R|X: make it writable while the stub patches it. */
+static void text_set_writable(bool writable)
+{
+	uintptr_t start = ROUND_DOWN((uintptr_t)__text_region_start, CONFIG_MMU_PAGE_SIZE);
+	uintptr_t end = (uintptr_t)__text_region_end;
+	uint32_t w = (uint32_t)__HVM_LINEAR_W << 28;
+
+	for (struct hexagon_linear_entry *e = hexagon_fixed_tail; (e->low != 0U) || (e->high != 0U);
+	     e++) {
+		uintptr_t base = (uintptr_t)(e->high & 0xfffffU) << 12;
+
+		if (((e->high & __HVM_LINEAR_CHAIN) != 0U) || (base < start) || (base >= end) ||
+		    ((hexagon_linear_entry_xwru(e) & __HVM_LINEAR_X) == 0U)) {
+			continue;
+		}
+
+		e->low = writable ? (e->low | w) : (e->low & ~w);
+	}
+
+	(void)hexagon_vm_clrmap((void *)start, end - start);
+}
+#else
+static inline void text_set_writable(bool writable)
+{
+	ARG_UNUSED(writable);
+}
+#endif
+
+/* The inserted breakpoint patching addr */
+static struct hexagon_gdb_bp *bp_inserted(uint32_t addr)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(breakpoints); i++) {
+		if (breakpoints[i].inserted && (breakpoints[i].patch == addr)) {
+			return &breakpoints[i];
+		}
+	}
+
+	return NULL;
+}
+
+/* Whether a breakpoint patches addr once inserted */
+static bool bp_site(uint32_t addr)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(breakpoints); i++) {
+		if ((breakpoints[i].addr != 0U) && (breakpoints[i].patch == addr)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* Insert all breakpoints but those at skip. Breakpoints may share a packet. */
+static void bps_insert(uint32_t skip)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(breakpoints); i++) {
+		struct hexagon_gdb_bp *bp = &breakpoints[i];
+
+		if ((bp->addr == 0U) || bp->inserted || (bp->patch == skip) ||
+		    (bp_inserted(bp->patch) != NULL)) {
+			continue;
+		}
+
+		bp->inserted = insn_patch(bp->patch, &bp->insn);
+	}
+}
+
+static void bps_remove(void)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(breakpoints); i++) {
+		if (breakpoints[i].inserted) {
+			insn_restore(&breakpoints[i]);
+			breakpoints[i].inserted = false;
+		}
+	}
 }
 
 static struct hexagon_gdb_bp *bp_find(struct hexagon_gdb_bp *bps, size_t count, uint32_t addr)
@@ -294,12 +419,6 @@ static size_t step_targets(uint32_t pc, uint32_t *targets)
 	return count;
 }
 
-static bool is_text(uint32_t addr)
-{
-	return (addr >= (uintptr_t)__text_region_start) &&
-	       (addr < (uintptr_t)__text_region_end) && ((addr & 0x3U) == 0U);
-}
-
 /* Whether the packet at pc can trap, e.g. to read or change IE */
 static bool packet_traps(uint32_t pc)
 {
@@ -338,8 +457,8 @@ static bool step_insert(uint32_t pc)
 		uint32_t t = targets[i];
 		struct hexagon_gdb_bp *bp = &step_bps[step_bp_count];
 
-		if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), t) != NULL) ||
-		    (bp_find(step_bps, step_bp_count, t) != NULL)) {
+		/* Breakpoints there trap anyway, but the one at pc. */
+		if (((t != pc) && bp_site(t)) || (bp_find(step_bps, step_bp_count, t) != NULL)) {
 			continue;
 		}
 
@@ -350,6 +469,7 @@ static bool step_insert(uint32_t pc)
 		}
 
 		bp->addr = t;
+		bp->patch = t;
 		step_bp_count++;
 	}
 
@@ -441,7 +561,11 @@ static void regs_to_ctx(struct event_context *ctx)
 /* Report the stop at pc with signal sig, and resume as the debugger says. */
 static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 {
+	in_stub = true;
+	text_set_writable(true);
 	step_remove();
+	bps_remove();
+	step_silent = false;
 	ctx->gsr |= step_saved_ie;
 	step_saved_ie = 0U;
 	regs_from_ctx(ctx, pc);
@@ -457,12 +581,34 @@ static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 	/*
 	 * Step with interrupts masked so the next stop is not in an ISR.
 	 * Packets that trap may read or change IE, so they run unmasked,
-	 * as does any step that might not stop again.
+	 * as does any step that might not stop again. Continuing from a
+	 * breakpoint steps over it first.
 	 */
-	if (step_pending && step_insert(pc) && !packet_traps(pc)) {
-		step_saved_ie = ctx->gsr & GSR_IE;
-		ctx->gsr &= ~GSR_IE;
+	if (step_pending || bp_site(pc)) {
+		if (step_insert(pc) && !packet_traps(pc)) {
+			step_saved_ie = ctx->gsr & GSR_IE;
+			ctx->gsr &= ~GSR_IE;
+		}
+
+		step_silent = !step_pending && (step_bp_count > 0U);
 	}
+
+	bps_insert(pc);
+	text_set_writable(false);
+	in_stub = false;
+}
+
+/* Finish stepping over a breakpoint: insert it and resume at pc. */
+static void step_over_done(struct event_context *ctx, uint32_t pc)
+{
+	text_set_writable(true);
+	step_remove();
+	ctx->gsr |= step_saved_ie;
+	step_saved_ie = 0U;
+	step_silent = false;
+	bps_insert(0U);
+	text_set_writable(false);
+	ctx->gelr = pc;
 }
 
 bool z_hexagon_gdb_trap(struct event_context *ctx)
@@ -484,9 +630,17 @@ bool z_hexagon_gdb_trap(struct event_context *ctx)
 	 * Stopped at a breakpoint: report its address and resume there once
 	 * it is removed. Other trap0(#0xdb) resume after the trap.
 	 */
-	if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), trap_pc) != NULL) ||
-	    (bp_find(step_bps, step_bp_count, trap_pc) != NULL)) {
+	if (bp_inserted(trap_pc) != NULL) {
 		pc = trap_pc;
+	} else if (bp_find(step_bps, step_bp_count, trap_pc) != NULL) {
+		if (step_silent) {
+			step_over_done(ctx, trap_pc);
+			return true;
+		}
+
+		pc = trap_pc;
+	} else {
+		/* Not ours, e.g. arch_gdb_init() */
 	}
 
 	gdb_enter(ctx, pc, GDB_EXCEPTION_BREAKPOINT);
@@ -528,7 +682,7 @@ static unsigned int fault_signal(unsigned int event_num, uint32_t cause)
 
 bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx)
 {
-	if (!z_gdb_attached()) {
+	if (!z_gdb_attached() || in_stub) {
 		return false;
 	}
 
@@ -601,11 +755,9 @@ void arch_gdb_resume_signal(struct gdb_ctx *ctx, uint8_t sig)
 
 void arch_gdb_detach(void)
 {
+	/* Removed while the stub runs: forget them. */
 	for (size_t i = 0; i < ARRAY_SIZE(breakpoints); i++) {
-		if (breakpoints[i].addr != 0U) {
-			insn_restore(&breakpoints[i]);
-			breakpoints[i].addr = 0U;
-		}
+		breakpoints[i].addr = 0U;
 	}
 }
 
@@ -682,13 +834,19 @@ size_t arch_gdb_reg_writeone(struct gdb_ctx *ctx, uint8_t *hex, size_t hexlen, u
 int arch_gdb_add_breakpoint(struct gdb_ctx *ctx, uint8_t type, uintptr_t addr, uint32_t kind)
 {
 	struct hexagon_gdb_bp *bp = NULL;
+	uint32_t patch;
+	uint8_t align;
 
 	ARG_UNUSED(ctx);
 	ARG_UNUSED(kind);
 
-	/* Software breakpoints only */
-	if (type != 0U) {
+	/* Hardware breakpoints are software ones: HVM has no debug registers. */
+	if ((type != 0U) && (type != 1U)) {
 		return -2;
+	}
+
+	if ((addr == 0U) || ((addr & 0x3U) != 0U)) {
+		return -1;
 	}
 
 	if (bp_find(breakpoints, ARRAY_SIZE(breakpoints), addr) != NULL) {
@@ -701,11 +859,17 @@ int arch_gdb_add_breakpoint(struct gdb_ctx *ctx, uint8_t type, uintptr_t addr, u
 		}
 	}
 
-	if ((bp == NULL) || (addr == 0U) || !insn_patch(addr, &bp->insn)) {
+	/* Packets outside text cannot be delimited. */
+	patch = is_text(addr) ? packet_start(addr) : addr;
+	if ((bp == NULL) ||
+	    (!is_text(patch) && !gdb_mem_can_write(patch, sizeof(uint32_t), &align))) {
 		return -1;
 	}
 
+	/* Inserted on resume */
 	bp->addr = addr;
+	bp->patch = patch;
+	bp->inserted = false;
 
 	return 0;
 }
@@ -717,7 +881,7 @@ int arch_gdb_remove_breakpoint(struct gdb_ctx *ctx, uint8_t type, uintptr_t addr
 	ARG_UNUSED(ctx);
 	ARG_UNUSED(kind);
 
-	if (type != 0U) {
+	if ((type != 0U) && (type != 1U)) {
 		return -2;
 	}
 
@@ -726,7 +890,7 @@ int arch_gdb_remove_breakpoint(struct gdb_ctx *ctx, uint8_t type, uintptr_t addr
 		return -1;
 	}
 
-	insn_restore(bp);
+	/* Not inserted while the stub runs */
 	bp->addr = 0U;
 
 	return 0;
