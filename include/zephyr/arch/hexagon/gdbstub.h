@@ -15,6 +15,9 @@
 /** trap0 immediate used for software breakpoints, as lldb does. */
 #define HEXAGON_GDB_BREAK_CAUSE 0xdbU
 
+/** trap0 immediate of a fatal error stopping for the debugger, reason in r0 */
+#define HEXAGON_GDB_ABORT_CAUSE 0xdcU
+
 /** trap0(#0xdb) as a single-instruction packet. */
 #define HEXAGON_GDB_BREAK_INSN 0x5400db0cU
 
@@ -76,6 +79,24 @@ struct event_context;
  * @retval false The trap was not a breakpoint.
  */
 bool z_hexagon_gdb_trap(struct event_context *ctx);
+
+/**
+ * @brief Enter the GDB stub on a fault event, if a debugger is attached.
+ *
+ * @param event_num Event number, HEXAGON_EVENT_*.
+ * @param ctx Event context of the fault.
+ *
+ * @retval true The debugger resumed without a signal: retry at its PC.
+ * @retval false Take the fatal error path.
+ */
+bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx);
+
+/**
+ * @brief Stop for the debugger on a fatal error, if one is attached.
+ *
+ * @param reason K_ERR_ reason, reported in r0.
+ */
+void z_hexagon_gdb_abort(unsigned int reason);
 
 #endif /* _ASMLANGUAGE */
 
