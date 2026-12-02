@@ -66,10 +66,17 @@ const size_t gdb_mem_num_regions = ARRAY_SIZE(gdb_mem_region_array);
 BUILD_ASSERT(offsetof(struct arch_esf, pc) == (HEXAGON_GDB_PC * sizeof(uint32_t)),
 	     "arch_esf must start with r0-r31");
 
-/* EVENT_EXIT restores all registers but the user SP, which HVM keeps in GOSP. */
+/*
+ * EVENT_EXIT restores all registers up to GP but the user SP, which HVM
+ * keeps in GOSP. Of the others, CS0 and CS1 are written directly.
+ */
 static bool reg_writable(uint32_t regno)
 {
-	return (regno < HEXAGON_GDB_NUM_REGS) && !((regno == HEXAGON_GDB_SP) && stop_user);
+	if ((regno == HEXAGON_GDB_SP) && stop_user) {
+		return false;
+	}
+
+	return (regno <= HEXAGON_GDB_CS1);
 }
 
 /* FP and LR as pushed by EVENT_ENTRY, and popped by EVENT_EXIT */
@@ -365,6 +372,21 @@ static void regs_from_ctx(const struct event_context *ctx, uint32_t pc)
 	regs[HEXAGON_GDB_USR] = ctx->usr;
 	__asm__ volatile("%0 = ugp" : "=r"(regs[HEXAGON_GDB_UGP]));
 	__asm__ volatile("%0 = gp" : "=r"(regs[HEXAGON_GDB_GP]));
+	__asm__ volatile("%0 = cs0" : "=r"(regs[HEXAGON_GDB_CS0]));
+	__asm__ volatile("%0 = cs1" : "=r"(regs[HEXAGON_GDB_CS1]));
+	/* Not counted for guests by HVM, which reads them as 0 */
+	__asm__ volatile("%0 = upcyclelo" : "=r"(regs[HEXAGON_GDB_UPCYCLELO]));
+	__asm__ volatile("%0 = upcyclehi" : "=r"(regs[HEXAGON_GDB_UPCYCLEHI]));
+	__asm__ volatile("%0 = pktcountlo" : "=r"(regs[HEXAGON_GDB_PKTCOUNTLO]));
+	__asm__ volatile("%0 = pktcounthi" : "=r"(regs[HEXAGON_GDB_PKTCOUNTHI]));
+	__asm__ volatile("%0 = framelimit" : "=r"(regs[HEXAGON_GDB_FRAMELIMIT]));
+	__asm__ volatile("%0 = framekey" : "=r"(regs[HEXAGON_GDB_FRAMEKEY]));
+	__asm__ volatile("%0 = utimerlo" : "=r"(regs[HEXAGON_GDB_UTIMERLO]));
+	__asm__ volatile("%0 = utimerhi" : "=r"(regs[HEXAGON_GDB_UTIMERHI]));
+	regs[HEXAGON_GDB_GELR] = ctx->gelr;
+	regs[HEXAGON_GDB_GSR] = ctx->gsr;
+	regs[HEXAGON_GDB_GOSP] = ctx->gosp;
+	regs[HEXAGON_GDB_BADVA] = ctx->badva;
 }
 
 static void regs_to_ctx(struct event_context *ctx)
@@ -397,6 +419,8 @@ static void regs_to_ctx(struct event_context *ctx)
 	ctx->usr = regs[HEXAGON_GDB_USR];
 	__asm__ volatile("ugp = %0" : : "r"(regs[HEXAGON_GDB_UGP]));
 	__asm__ volatile("gp = %0" : : "r"(regs[HEXAGON_GDB_GP]));
+	__asm__ volatile("cs0 = %0" : : "r"(regs[HEXAGON_GDB_CS0]));
+	__asm__ volatile("cs1 = %0" : : "r"(regs[HEXAGON_GDB_CS1]));
 }
 
 bool z_hexagon_gdb_trap(struct event_context *ctx)
@@ -568,24 +592,102 @@ void arch_gdb_post_memory_write(uintptr_t addr, size_t len, uint8_t align)
 }
 
 static const char *const reg_names[] = {
-	[HEXAGON_GDB_PC] = "pc",   [HEXAGON_GDB_P3_0] = "p3_0", [HEXAGON_GDB_SA0] = "sa0",
-	[HEXAGON_GDB_LC0] = "lc0", [HEXAGON_GDB_SA1] = "sa1",   [HEXAGON_GDB_LC1] = "lc1",
-	[HEXAGON_GDB_M0] = "m0",   [HEXAGON_GDB_M1] = "m1",     [HEXAGON_GDB_USR] = "usr",
-	[HEXAGON_GDB_UGP] = "ugp", [HEXAGON_GDB_GP] = "gp",
+	[HEXAGON_GDB_PC] = "pc",
+	[HEXAGON_GDB_P3_0] = "p3_0",
+	[HEXAGON_GDB_SA0] = "sa0",
+	[HEXAGON_GDB_LC0] = "lc0",
+	[HEXAGON_GDB_SA1] = "sa1",
+	[HEXAGON_GDB_LC1] = "lc1",
+	[HEXAGON_GDB_M0] = "m0",
+	[HEXAGON_GDB_M1] = "m1",
+	[HEXAGON_GDB_USR] = "usr",
+	[HEXAGON_GDB_UGP] = "ugp",
+	[HEXAGON_GDB_GP] = "gp",
+	[HEXAGON_GDB_CS0] = "cs0",
+	[HEXAGON_GDB_CS1] = "cs1",
+	[HEXAGON_GDB_UPCYCLELO] = "upcyclelo",
+	[HEXAGON_GDB_UPCYCLEHI] = "upcyclehi",
+	[HEXAGON_GDB_FRAMELIMIT] = "framelimit",
+	[HEXAGON_GDB_FRAMEKEY] = "framekey",
+	[HEXAGON_GDB_PKTCOUNTLO] = "pktcountlo",
+	[HEXAGON_GDB_PKTCOUNTHI] = "pktcounthi",
+	[HEXAGON_GDB_UTIMERLO] = "utimerlo",
+	[HEXAGON_GDB_UTIMERHI] = "utimerhi",
+	[HEXAGON_GDB_GELR] = "gelr",
+	[HEXAGON_GDB_GSR] = "gsr",
+	[HEXAGON_GDB_GOSP] = "gosp",
+	[HEXAGON_GDB_BADVA] = "gbadva",
 };
 
 /* DWARF numbers used by the Hexagon toolchain */
 static const uint8_t reg_dwarf[] = {
-	[HEXAGON_GDB_PC] = 76,  [HEXAGON_GDB_P3_0] = 71, [HEXAGON_GDB_SA0] = 67,
-	[HEXAGON_GDB_LC0] = 68, [HEXAGON_GDB_SA1] = 69,  [HEXAGON_GDB_LC1] = 70,
-	[HEXAGON_GDB_M0] = 73,  [HEXAGON_GDB_M1] = 74,   [HEXAGON_GDB_USR] = 75,
-	[HEXAGON_GDB_UGP] = 77, [HEXAGON_GDB_GP] = 78,
+	[HEXAGON_GDB_PC] = 76,
+	[HEXAGON_GDB_P3_0] = 71,
+	[HEXAGON_GDB_SA0] = 67,
+	[HEXAGON_GDB_LC0] = 68,
+	[HEXAGON_GDB_SA1] = 69,
+	[HEXAGON_GDB_LC1] = 70,
+	[HEXAGON_GDB_M0] = 73,
+	[HEXAGON_GDB_M1] = 74,
+	[HEXAGON_GDB_USR] = 75,
+	[HEXAGON_GDB_UGP] = 77,
+	[HEXAGON_GDB_GP] = 78,
+	[HEXAGON_GDB_CS0] = 79,
+	[HEXAGON_GDB_CS1] = 80,
+	[HEXAGON_GDB_UPCYCLELO] = 81,
+	[HEXAGON_GDB_UPCYCLEHI] = 82,
+	[HEXAGON_GDB_FRAMELIMIT] = 83,
+	[HEXAGON_GDB_FRAMEKEY] = 84,
+	[HEXAGON_GDB_PKTCOUNTLO] = 85,
+	[HEXAGON_GDB_PKTCOUNTHI] = 86,
+	[HEXAGON_GDB_UTIMERLO] = 97,
+	[HEXAGON_GDB_UTIMERHI] = 98,
+	[HEXAGON_GDB_GELR] = 220,
+	[HEXAGON_GDB_GSR] = 221,
+	[HEXAGON_GDB_GOSP] = 222,
+	[HEXAGON_GDB_BADVA] = 223,
 };
+
+static const char *reg_set(uint32_t regno)
+{
+	if (regno <= HEXAGON_GDB_PC) {
+		return "General Purpose Registers";
+	}
+
+	if (regno < HEXAGON_GDB_GELR) {
+		return "Control Registers";
+	}
+
+	return "Guest Registers";
+}
+
+size_t arch_gdb_host_info(char *buf, size_t buflen)
+{
+	static const char triple[] = "hexagon-unknown-unknown-elf";
+	size_t n;
+	int len;
+
+	len = snprintf(buf, buflen, "triple:");
+	if ((len < 0) || ((size_t)len >= buflen)) {
+		return 0;
+	}
+
+	n = (size_t)len;
+	n += bin2hex((const uint8_t *)triple, strlen(triple), buf + n, buflen - n);
+
+	len = snprintf(buf + n, buflen - n,
+		       ";ptrsize:4;endian:little;watchpoint_exceptions_received:before;");
+	if ((len < 0) || ((size_t)len >= (buflen - n))) {
+		return 0;
+	}
+
+	return n + (size_t)len;
+}
 
 size_t arch_gdb_reg_info(uint32_t regno, char *buf, size_t buflen)
 {
 	const char *generic = NULL;
-	char name[8];
+	char name[12];
 	uint32_t dwarf;
 	int len;
 
@@ -621,10 +723,8 @@ size_t arch_gdb_reg_info(uint32_t regno, char *buf, size_t buflen)
 	len = snprintf(buf, buflen,
 		       "name:%s;bitsize:32;offset:%u;encoding:uint;format:hex;"
 		       "set:%s;dwarf:%u;%s%s%s",
-		       name, regno * 4U,
-		       (regno <= HEXAGON_GDB_PC) ? "General Purpose Registers"
-						 : "Control Registers",
-		       dwarf, (generic != NULL) ? "generic:" : "",
+		       name, regno * 4U, reg_set(regno), dwarf,
+		       (generic != NULL) ? "generic:" : "",
 		       (generic != NULL) ? generic : "", (generic != NULL) ? ";" : "");
 
 	if ((len < 0) || ((size_t)len >= buflen)) {
