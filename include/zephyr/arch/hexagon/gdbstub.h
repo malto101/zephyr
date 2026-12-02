@@ -98,6 +98,9 @@ bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx);
  */
 void z_hexagon_gdb_abort(unsigned int reason);
 
+/** Event context of the interrupt being handled, NULL if none */
+extern struct event_context *z_hexagon_gdb_irq_ctx;
+
 #endif /* _ASMLANGUAGE */
 
 #endif /* ZEPHYR_INCLUDE_ARCH_HEXAGON_GDBSTUB_H_ */

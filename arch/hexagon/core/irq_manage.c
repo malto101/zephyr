@@ -225,6 +225,9 @@ static void z_hexagon_interrupt_handler(struct event_context *ctx)
 
 	/* Track ISR nesting so arch_is_in_isr() works correctly */
 	z_hexagon_isr_nesting++;
+#ifdef CONFIG_GDBSTUB_INTERRUPT
+	z_hexagon_gdb_irq_ctx = ctx;
+#endif
 
 	if (IS_ENABLED(CONFIG_HEXAGON_HVX)) {
 		z_hexagon_hvx_isr_enter();
@@ -240,6 +243,9 @@ static void z_hexagon_interrupt_handler(struct event_context *ctx)
 	z_irq_spurious(NULL);
 #endif
 
+#ifdef CONFIG_GDBSTUB_INTERRUPT
+	z_hexagon_gdb_irq_ctx = NULL;
+#endif
 	z_hexagon_isr_nesting--;
 
 	if (IS_ENABLED(CONFIG_HEXAGON_HVX) && (z_hexagon_isr_nesting == 0U)) {
