@@ -24,6 +24,17 @@ config GDBSTUB_BUF_SZ
 	# A 'g' reply is 57 registers, 456 hex digits; room for qXfer too.
 	default 1024 if GDBSTUB
 
+config HEXAGON_GDBSTUB_HW_STEP
+	bool "Single-step with GSR.SS"
+	depends on GDBSTUB
+	default y
+	help
+	  Step one packet by returning to it with GSR.SS set, which HVM
+	  reports as a debug event once the packet commits. Text is not
+	  patched. Packets that trap are still stepped with temporary
+	  breakpoints. Say n if the hypervisor or emulator does not raise
+	  the debug event.
+
 config PRIVILEGED_STACK_SIZE
 	# Sizes thread->arch.priv_stack, the kernel-side stack each K_USER
 	# thread uses for event/syscall handling (see arch_user_mode_enter()).
