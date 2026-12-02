@@ -477,11 +477,13 @@ SECTION_FUNC(TEXT, z_hexagon_enhanced_interrupt)
 	EVENT_ENTRY 7
 	EVENT_EXIT 7
 
-#if defined(CONFIG_ARCH_STACKWALK) && defined(CONFIG_MULTITHREADING)
+#if (defined(CONFIG_ARCH_STACKWALK) || defined(CONFIG_GDBSTUB)) && \
+	defined(CONFIG_MULTITHREADING)
 /*
  * Return addresses of the EVENT_EXIT context switch call, zero-terminated.
  * A switch frame whose LR is one of these was saved by a thread preempted
- * by an event; arch_stack_walk() unwinds it through the event frame.
+ * by an event; arch_stack_walk() and the GDB stub unwind it through the
+ * event frame.
  */
 GDATA(z_hexagon_event_switch_ret)
 SECTION_VAR(RODATA, z_hexagon_event_switch_ret)

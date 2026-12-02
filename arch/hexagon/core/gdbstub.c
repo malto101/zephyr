@@ -25,6 +25,7 @@
 #include <hexagon_vm.h>
 #include <hexagon_fatal.h>
 #include <event_context.h>
+#include <switch_frame.h>
 #ifdef CONFIG_HEXAGON_MMU
 #include <hexagon_mmu.h>
 #endif
@@ -807,16 +808,16 @@ static void step_remove(void)
 	}
 }
 
-static void regs_from_ctx(const struct event_context *ctx, uint32_t pc)
+/* Registers saved in an event context */
+static void ctx_to_regs(uint32_t *regs, const struct event_context *ctx, uint32_t pc)
 {
 	struct arch_esf esf;
-	uint32_t *regs = debug_ctx.regs;
+	bool user = (ctx->gsr & GSR_UM) != 0U;
 
 	z_hexagon_esf_from_ctx(&esf, HEXAGON_EVENT_TRAP0, ctx);
 	memcpy(regs, &esf, HEXAGON_GDB_PC * sizeof(uint32_t));
 
-	stop_user = (ctx->gsr & GSR_UM) != 0U;
-	regs[HEXAGON_GDB_SP] = stop_user ? ctx->gosp : ctx->sp;
+	regs[HEXAGON_GDB_SP] = user ? ctx->gosp : ctx->sp;
 	regs[HEXAGON_GDB_FP] = event_frame((struct event_context *)ctx)[0];
 	regs[HEXAGON_GDB_PC] = pc;
 	regs[HEXAGON_GDB_P3_0] = ctx->pred_regs;
@@ -827,6 +828,18 @@ static void regs_from_ctx(const struct event_context *ctx, uint32_t pc)
 	regs[HEXAGON_GDB_M0] = ctx->m0;
 	regs[HEXAGON_GDB_M1] = ctx->m1;
 	regs[HEXAGON_GDB_USR] = ctx->usr;
+	regs[HEXAGON_GDB_GELR] = ctx->gelr;
+	regs[HEXAGON_GDB_GSR] = ctx->gsr;
+	regs[HEXAGON_GDB_GOSP] = ctx->gosp;
+	regs[HEXAGON_GDB_BADVA] = ctx->badva;
+}
+
+static void regs_from_ctx(const struct event_context *ctx, uint32_t pc)
+{
+	uint32_t *regs = debug_ctx.regs;
+
+	ctx_to_regs(regs, ctx, pc);
+	stop_user = (ctx->gsr & GSR_UM) != 0U;
 	__asm__ volatile("%0 = ugp" : "=r"(regs[HEXAGON_GDB_UGP]));
 	__asm__ volatile("%0 = gp" : "=r"(regs[HEXAGON_GDB_GP]));
 	__asm__ volatile("%0 = cs0" : "=r"(regs[HEXAGON_GDB_CS0]));
@@ -840,11 +853,68 @@ static void regs_from_ctx(const struct event_context *ctx, uint32_t pc)
 	__asm__ volatile("%0 = framekey" : "=r"(regs[HEXAGON_GDB_FRAMEKEY]));
 	__asm__ volatile("%0 = utimerlo" : "=r"(regs[HEXAGON_GDB_UTIMERLO]));
 	__asm__ volatile("%0 = utimerhi" : "=r"(regs[HEXAGON_GDB_UTIMERHI]));
-	regs[HEXAGON_GDB_GELR] = ctx->gelr;
-	regs[HEXAGON_GDB_GSR] = ctx->gsr;
-	regs[HEXAGON_GDB_GOSP] = ctx->gosp;
-	regs[HEXAGON_GDB_BADVA] = ctx->badva;
 }
+
+#ifdef CONFIG_MULTITHREADING
+/* EVENT_EXIT context switch return addresses, see event_handlers.S. */
+extern const uintptr_t z_hexagon_event_switch_ret[];
+
+static bool is_event_switch_ret(uint32_t lr)
+{
+	for (const uintptr_t *ret = z_hexagon_event_switch_ret; *ret != 0U; ret++) {
+		if (*ret == lr) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * A switched out thread has callee-saved registers in its switch frame.
+ * One preempted by an event has all of them in the event context, with
+ * the event frame at the saved FP.
+ */
+bool arch_gdb_thread_ctx(const struct k_thread *thread, struct gdb_ctx *ctx)
+{
+	const uint32_t *frame = thread->switch_handle;
+	uint32_t fp;
+	uint32_t lr;
+
+	/* Running, or switching, on another CPU */
+	if (frame == NULL) {
+		return false;
+	}
+
+	memset(ctx->regs, 0, sizeof(ctx->regs));
+	fp = frame[SWITCH_FP_LR / 4U];
+	lr = frame[(SWITCH_FP_LR / 4U) + 1U];
+
+	if (is_event_switch_ret(lr)) {
+		const struct event_context *ectx = (const void *)(fp - EVENT_CTX_SIZE);
+
+		ctx_to_regs(ctx->regs, ectx, ectx->gelr);
+	} else {
+		memcpy(&ctx->regs[HEXAGON_GDB_R16], &frame[SWITCH_R1716 / 4U],
+		       12U * sizeof(uint32_t));
+		ctx->regs[HEXAGON_GDB_SP] = (uint32_t)frame + SWITCH_FRAME_SIZE;
+		ctx->regs[HEXAGON_GDB_FP] = fp;
+		ctx->regs[HEXAGON_GDB_LR] = lr;
+		ctx->regs[HEXAGON_GDB_PC] = lr;
+	}
+
+#ifdef CONFIG_THREAD_LOCAL_STORAGE
+	ctx->regs[HEXAGON_GDB_UGP] = frame[SWITCH_UGP / 4U];
+#endif
+#ifdef CONFIG_USERSPACE
+	ctx->regs[HEXAGON_GDB_GOSP] = frame[SWITCH_GOSP / 4U];
+#endif
+	__asm__ volatile("%0 = gp" : "=r"(ctx->regs[HEXAGON_GDB_GP]));
+	ctx->exception = debug_ctx.exception;
+
+	return true;
+}
+#endif
 
 static void regs_to_ctx(struct event_context *ctx)
 {
