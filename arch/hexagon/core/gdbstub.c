@@ -65,10 +65,17 @@ const size_t gdb_mem_num_regions = ARRAY_SIZE(gdb_mem_region_array);
 BUILD_ASSERT(offsetof(struct arch_esf, pc) == (HEXAGON_GDB_PC * sizeof(uint32_t)),
 	     "arch_esf must start with r0-r31");
 
-/* EVENT_EXIT restores all registers but the user SP, which HVM keeps in GOSP. */
+/*
+ * EVENT_EXIT restores all registers up to GP but the user SP, which HVM
+ * keeps in GOSP. Of the others, CS0 and CS1 are written directly.
+ */
 static bool reg_writable(uint32_t regno)
 {
-	return (regno < HEXAGON_GDB_NUM_REGS) && !((regno == HEXAGON_GDB_SP) && stop_user);
+	if ((regno == HEXAGON_GDB_SP) && stop_user) {
+		return false;
+	}
+
+	return (regno <= HEXAGON_GDB_CS1);
 }
 
 /* FP and LR as pushed by EVENT_ENTRY, and popped by EVENT_EXIT */
@@ -364,6 +371,21 @@ static void regs_from_ctx(const struct event_context *ctx, uint32_t pc)
 	regs[HEXAGON_GDB_USR] = ctx->usr;
 	__asm__ volatile("%0 = ugp" : "=r"(regs[HEXAGON_GDB_UGP]));
 	__asm__ volatile("%0 = gp" : "=r"(regs[HEXAGON_GDB_GP]));
+	__asm__ volatile("%0 = cs0" : "=r"(regs[HEXAGON_GDB_CS0]));
+	__asm__ volatile("%0 = cs1" : "=r"(regs[HEXAGON_GDB_CS1]));
+	/* Not counted for guests by HVM, which reads them as 0 */
+	__asm__ volatile("%0 = upcyclelo" : "=r"(regs[HEXAGON_GDB_UPCYCLELO]));
+	__asm__ volatile("%0 = upcyclehi" : "=r"(regs[HEXAGON_GDB_UPCYCLEHI]));
+	__asm__ volatile("%0 = pktcountlo" : "=r"(regs[HEXAGON_GDB_PKTCOUNTLO]));
+	__asm__ volatile("%0 = pktcounthi" : "=r"(regs[HEXAGON_GDB_PKTCOUNTHI]));
+	__asm__ volatile("%0 = framelimit" : "=r"(regs[HEXAGON_GDB_FRAMELIMIT]));
+	__asm__ volatile("%0 = framekey" : "=r"(regs[HEXAGON_GDB_FRAMEKEY]));
+	__asm__ volatile("%0 = utimerlo" : "=r"(regs[HEXAGON_GDB_UTIMERLO]));
+	__asm__ volatile("%0 = utimerhi" : "=r"(regs[HEXAGON_GDB_UTIMERHI]));
+	regs[HEXAGON_GDB_GELR] = ctx->gelr;
+	regs[HEXAGON_GDB_GSR] = ctx->gsr;
+	regs[HEXAGON_GDB_GOSP] = ctx->gosp;
+	regs[HEXAGON_GDB_BADVA] = ctx->badva;
 }
 
 static void regs_to_ctx(struct event_context *ctx)
@@ -396,6 +418,8 @@ static void regs_to_ctx(struct event_context *ctx)
 	ctx->usr = regs[HEXAGON_GDB_USR];
 	__asm__ volatile("ugp = %0" : : "r"(regs[HEXAGON_GDB_UGP]));
 	__asm__ volatile("gp = %0" : : "r"(regs[HEXAGON_GDB_GP]));
+	__asm__ volatile("cs0 = %0" : : "r"(regs[HEXAGON_GDB_CS0]));
+	__asm__ volatile("cs1 = %0" : : "r"(regs[HEXAGON_GDB_CS1]));
 }
 
 bool z_hexagon_gdb_trap(struct event_context *ctx)

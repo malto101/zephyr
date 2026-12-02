@@ -14,8 +14,8 @@ config MAIN_STACK_SIZE
 	default 2048
 
 config GDBSTUB_BUF_SZ
-	# A 'g' reply is 43 registers, 344 hex digits.
-	default 352 if GDBSTUB
+	# A 'g' reply is 57 registers, 456 hex digits; room for qXfer too.
+	default 1024 if GDBSTUB
 
 config PRIVILEGED_STACK_SIZE
 	# Sizes thread->arch.priv_stack, the kernel-side stack each K_USER
