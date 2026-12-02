@@ -1,0 +1,23 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+common:
+  tags:
+    - debug
+    - gdbstub
+  platform_allow:
+    - qemu_hexagon/qemu_hexagon_virt
+  integration_platforms:
+    - qemu_hexagon/qemu_hexagon_virt
+  harness: pytest
+  harness_config:
+    pytest_root:
+      - "pytest/test_gdbstub_lldb.py"
+  timeout: 240
+
+tests:
+  debug.gdbstub_lldb: {}
+  # Watchpoints are emulated with the MMU
+  debug.gdbstub_lldb.mmu:
+    extra_configs:
+      - CONFIG_HEXAGON_MMU=y
