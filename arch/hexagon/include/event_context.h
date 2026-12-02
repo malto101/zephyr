@@ -40,7 +40,8 @@
  *
  * With CONFIG_DEBUG_COREDUMP, fault events (machine check, exception,
  * debug) also save r16-r27 at 0x78-0xa7, for a total size of 0xa8.
- * With CONFIG_GDBSTUB, all events save them.
+ * With CONFIG_GDBSTUB, all events save them and the SP before the event
+ * at 0xa8, for a total size of 0xb0, and EVENT_EXIT restores both.
  */
 
 #ifndef ZEPHYR_ARCH_HEXAGON_INCLUDE_EVENT_CONTEXT_H_
@@ -78,13 +79,19 @@ struct event_context {
 #if defined(CONFIG_DEBUG_COREDUMP) || defined(CONFIG_GDBSTUB)
 	uint32_t r16_r27[12];      /**< r16-r27, see EVENT_ENTRY */
 #endif
+#ifdef CONFIG_GDBSTUB
+	uint32_t sp;               /**< SP before the event */
+	uint32_t pad;
+#endif
 };
 
 /** @brief Size of struct event_context in bytes (must equal EVENT_CTX_SIZE). */
 #define EVENT_CTX_SIZE_C sizeof(struct event_context)
 
 /* EVENT_CTX_SIZE must match the save layout in event_handlers.S. */
-#if defined(CONFIG_DEBUG_COREDUMP) || defined(CONFIG_GDBSTUB)
+#if defined(CONFIG_GDBSTUB)
+#define EVENT_CTX_SIZE 0xb0
+#elif defined(CONFIG_DEBUG_COREDUMP)
 #define EVENT_CTX_SIZE 0xa8
 #else
 #define EVENT_CTX_SIZE 0x78
@@ -106,6 +113,10 @@ BUILD_ASSERT(EVENT_CTX_SIZE_C == EVENT_CTX_SIZE,
 #if defined(CONFIG_DEBUG_COREDUMP) || defined(CONFIG_GDBSTUB)
 BUILD_ASSERT(offsetof(struct event_context, r16_r27) == 0x78,
 	     "r16_r27 must match EVENT_CTX_R16_R17 in event_handlers.S");
+#endif
+#ifdef CONFIG_GDBSTUB
+BUILD_ASSERT(offsetof(struct event_context, sp) == 0xa8,
+	     "sp must match EVENT_CTX_SP in event_handlers.S");
 #endif
 
 #endif /* _ASMLANGUAGE */
