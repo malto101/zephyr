@@ -299,6 +299,60 @@ Use LLDB to connect to the target. GDB does not support the Hexagon ISA:
    (lldb) b main
    (lldb) continue
 
+Debugging with the GDB stub
+---------------------------
+
+QEMU's debug server sees the HVM monitor and the guest as one CPU. The Zephyr
+:ref:`gdbstub` instead runs in the guest and knows its threads. The only UART
+then carries the remote protocol, so the console must be disabled:
+
+.. code-block:: cfg
+
+   CONFIG_GDBSTUB=y
+   CONFIG_GDBSTUB_SERIAL_BACKEND=y
+   CONFIG_GDBSTUB_LLDB=y
+   CONFIG_UART_INTERRUPT_DRIVEN=y
+   CONFIG_THREAD_MONITOR=y
+   CONFIG_THREAD_NAME=y
+   CONFIG_UART_CONSOLE=n
+   CONFIG_EARLY_CONSOLE=n
+
+with ``zephyr,gdbstub-uart = &uart0;`` in the ``chosen`` node. Serve the UART
+on a TCP port and connect LLDB to it:
+
+.. code-block:: console
+
+   $ qemu-system-hexagon \
+       -machine virt -m 4G -display none -monitor none \
+       -bios path/to/hexagon-hypervisor/linux/loadlinux \
+       -device loader,file=build/zephyr/zephyr.elf \
+       -serial tcp::5678,server=on,wait=on
+   $ lldb build/zephyr/zephyr.elf
+   (lldb) settings set target.process.disable-memory-cache true
+   (lldb) gdb-remote 5678
+
+The stub supports breakpoints, stepping, watchpoints, register writes, all
+threads with their names, registers and backtraces, stops on faults and fatal
+errors, and Ctrl-C. ``tests/subsys/debug/gdbstub_lldb`` exercises these.
+
+HVM gives guests no debug registers, which leads to these limits:
+
+* Steps return with GSR.SS set
+  (:kconfig:option:`CONFIG_HEXAGON_GDBSTUB_HW_STEP`). Packets that trap, and
+  all packets with that option off, are stepped with temporary breakpoints
+  after the packet. A breakpoint inside a packet stops at the packet start.
+  Hardware breakpoints are software ones.
+* Watchpoints need :kconfig:option:`CONFIG_HEXAGON_MMU` and are emulated with
+  page protection, so other accesses to a watched 4KB page are slow. Under a
+  monitor that cleans the whole data cache for each ``vmcache`` call, such as
+  minivm, a page that the timer interrupt uses stalls the target. Pages of stacks, text and rodata
+  cannot be watched. With
+  :kconfig:option:`CONFIG_USERSPACE` or without the MMU, LLDB reports no
+  watchpoint slots.
+* ``UPCYCLE`` and ``PKTCOUNT`` read as 0. The user SP of an event from user
+  mode and the registers of threads other than the stopped one are read-only.
+* ``thread return`` does not set the return value; write ``r0`` instead.
+
 References
 **********
 
