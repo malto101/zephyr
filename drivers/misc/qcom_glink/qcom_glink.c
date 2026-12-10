@@ -11,8 +11,11 @@
  * doorbell. Each endpoint is one channel, opened under the endpoint name.
  *
  * Only a minimal subset is implemented: we send into the receive buffers
- * (intents) the host announces, and announce one reusable intent of our own
- * per channel. Commands we do not need are parsed only to skip them.
+ * (intents) the host announces, and announce QCOM_GLINK_RX_INTENTS reusable
+ * intents of our own per channel. Messages are handled one at a time, in
+ * ring order, so all of them share one buffer; the intents are only credits
+ * that let the host queue several messages. Commands we do not need are
+ * parsed only to skip them.
  */
 
 #define DT_DRV_COMPAT qcom_glink_smem
@@ -98,6 +101,7 @@ struct glink_channel {
 	bool bound;
 	bool rx_drop;
 	size_t rx_len;
+	uint32_t rx_iid;
 	struct glink_intent intents[CONFIG_QCOM_GLINK_REMOTE_INTENTS];
 	uint8_t rx_buf[CONFIG_QCOM_GLINK_RX_SIZE];
 };
@@ -264,11 +268,17 @@ static void tx_open(struct glink_data *data, struct glink_channel *ch)
 	ch->open_sent = tx_cmd(data, &c, sizeof(c), ch->name, name_len);
 }
 
-/* Announce our one receive buffer; its ID is the channel ID */
+/* Announce our receive intents, IDs 1..N */
 static void tx_intent(struct glink_data *data, struct glink_channel *ch)
 {
-	struct glink_cmd c = {.cmd = CMD_INTENT, .param1 = ch->lcid, .param2 = 1U};
-	uint32_t pair[2] = {sizeof(ch->rx_buf), ch->lcid};
+	struct glink_cmd c = {.cmd = CMD_INTENT, .param1 = ch->lcid,
+			      .param2 = CONFIG_QCOM_GLINK_RX_INTENTS};
+	uint32_t pair[CONFIG_QCOM_GLINK_RX_INTENTS][2];
+
+	for (uint32_t i = 0; i < ARRAY_SIZE(pair); i++) {
+		pair[i][0] = sizeof(ch->rx_buf);
+		pair[i][1] = i + 1U;
+	}
 
 	if (!tx_cmd(data, &c, sizeof(c), pair, sizeof(pair))) {
 		LOG_ERR("tx full, intent dropped");
@@ -340,6 +350,13 @@ static bool rx_data(struct glink_data *data, const struct glink_data_hdr *d)
 
 	if (ch == NULL) {
 		return false;
+	}
+
+	if (ch->rx_len == 0U) {
+		ch->rx_iid = d->hdr.param2;
+	} else if (d->hdr.param2 != ch->rx_iid) {
+		/* Interleaved messages on one channel: not supported */
+		ch->rx_drop = true;
 	}
 
 	if (ch->rx_len + d->chunk > sizeof(ch->rx_buf)) {
@@ -442,9 +459,9 @@ static size_t rx_cmd(struct glink_data *data, size_t avail, bool *kick,
 		break;
 	case CMD_INTENT_REQ:
 		/*
-		 * The host asks while our buffer is in flight. Any data sent
-		 * before this request is handled and released by now, so grant
-		 * it and release the buffer again to wake the host up.
+		 * The host asks while all our intents are in flight. Any data
+		 * sent before this request is handled and released by now, so
+		 * grant it and release one intent again to wake the host up.
 		 */
 		ch = ch_by_rcid(data, c.param1);
 		if (ch != NULL) {
@@ -452,7 +469,7 @@ static size_t rx_cmd(struct glink_data *data, size_t avail, bool *kick,
 
 			tx_simple(data, CMD_INTENT_REQ_ACK, ch->lcid, fits);
 			if (fits) {
-				tx_simple(data, CMD_RX_DONE_REUSE, ch->lcid, ch->lcid);
+				tx_simple(data, CMD_RX_DONE_REUSE, ch->lcid, 1U);
 			}
 			*kick = true;
 		}
@@ -539,7 +556,7 @@ static void glink_work(struct k_work *work)
 			key = k_spin_lock(&data->lock);
 			rx->rx_len = 0;
 			rx->rx_drop = false;
-			tx_simple(data, CMD_RX_DONE_REUSE, rx->lcid, rx->lcid);
+			tx_simple(data, CMD_RX_DONE_REUSE, rx->lcid, rx->rx_iid);
 			k_spin_unlock(&data->lock, key);
 			kick = true;
 		}

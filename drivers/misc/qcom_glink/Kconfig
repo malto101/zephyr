@@ -34,11 +34,19 @@ config QCOM_GLINK_REMOTE_INTENTS
 	int "Remote receive buffers tracked per channel"
 	default 8
 
+config QCOM_GLINK_RX_INTENTS
+	int "Receive intents announced per channel"
+	default 16
+	range 1 64
+	help
+	  Number of messages the host may queue to a channel before it waits
+	  for a release. They share one buffer and cost no RAM each.
+
 config QCOM_GLINK_RX_SIZE
 	int "Receive buffer size per channel"
 	default 512
 	help
-	  Size of the one receive buffer (intent) announced per channel.
+	  Size of the receive buffer and of each announced intent.
 	  Larger messages from the host are dropped.
 
 module = QCOM_GLINK
