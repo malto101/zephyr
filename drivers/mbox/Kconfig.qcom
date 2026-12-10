@@ -15,3 +15,13 @@ config MBOX_QCOM_RX_CHANNELS
 	depends on MBOX_QCOM
 	help
 	  How many channels a single mailbox instance can receive on.
+
+config MBOX_QCOM_RECHECK_US
+	int "Re-check for signals this long after each interrupt (us)"
+	default 1000 if HEXAGON_HVM
+	default 0
+	depends on MBOX_QCOM
+	help
+	  HVM can leave a mailbox interrupt pending until another interrupt
+	  arrives. Polling once shortly after each interrupt bounds that
+	  delay. 0 disables it.

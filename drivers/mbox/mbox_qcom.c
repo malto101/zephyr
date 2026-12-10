@@ -18,6 +18,7 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/mbox.h>
 #include <zephyr/irq.h>
+#include <zephyr/kernel.h>
 #include <zephyr/spinlock.h>
 #include <zephyr/sys/barrier.h>
 #include <zephyr/sys/device_mmio.h>
@@ -42,10 +43,13 @@ struct mbox_qcom_rx {
 struct mbox_qcom_config {
 	DEVICE_MMIO_ROM;
 	void (*irq_config)(void);
+	unsigned int irq;
 };
 
 struct mbox_qcom_data {
 	DEVICE_MMIO_RAM;
+	const struct device *dev;
+	struct k_timer recheck;
 	struct k_spinlock lock;
 	struct mbox_qcom_rx rx[CONFIG_MBOX_QCOM_RX_CHANNELS];
 };
@@ -152,16 +156,47 @@ static void mbox_qcom_drain(const struct device *dev)
 
 static void mbox_qcom_isr(const struct device *dev)
 {
+	const struct mbox_qcom_config *cfg = dev->config;
+	struct mbox_qcom_data *data = dev->data;
+
 	mbox_qcom_drain(dev);
+
+	/*
+	 * HVM masks the line on delivery and only sees edges. A signal that
+	 * arrives after the drain but before the unmask keeps the line high
+	 * without a new edge, and we would never be woken again. Unmask here
+	 * and drain once more to pick it up.
+	 */
+	irq_enable(cfg->irq);
+	mbox_qcom_drain(dev);
+#if CONFIG_MBOX_QCOM_RECHECK_US > 0
+	k_timer_start(&data->recheck, K_USEC(CONFIG_MBOX_QCOM_RECHECK_US), K_NO_WAIT);
+#else
+	ARG_UNUSED(data);
+#endif
+}
+
+/*
+ * HVM can leave a signal latched but undelivered until some other interrupt
+ * arrives. Look again shortly after each interrupt.
+ */
+static void mbox_qcom_recheck(struct k_timer *t)
+{
+	struct mbox_qcom_data *data = CONTAINER_OF(t, struct mbox_qcom_data, recheck);
+
+	mbox_qcom_drain(data->dev);
 }
 
 static int mbox_qcom_init(const struct device *dev)
 {
 	const struct mbox_qcom_config *cfg = dev->config;
+	struct mbox_qcom_data *data = dev->data;
 	mm_reg_t base;
 
 	DEVICE_MMIO_MAP(dev, K_MEM_CACHE_NONE);
 	base = DEVICE_MMIO_GET(dev);
+	data->dev = dev;
+	k_timer_init(&data->recheck, mbox_qcom_recheck, NULL);
 
 	/* We clear each signal ourselves in mbox_qcom_drain() */
 	sys_write32(sys_read32(base + REG_CONFIG) & ~CLEAR_ON_RECV_RD, base + REG_CONFIG);
@@ -195,6 +230,7 @@ static DEVICE_API(mbox, mbox_qcom_api) = {
 	static const struct mbox_qcom_config mbox_qcom_config_##n = {                              \
 		DEVICE_MMIO_ROM_INIT(DT_DRV_INST(n)),                                              \
 		.irq_config = mbox_qcom_irq_config_##n,                                            \
+		.irq = DT_INST_IRQN(n),                                                            \
 	};                                                                                         \
                                                                                                    \
 	static struct mbox_qcom_data mbox_qcom_data_##n;                                           \
