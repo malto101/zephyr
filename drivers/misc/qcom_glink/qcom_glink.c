@@ -481,17 +481,18 @@ static void glink_work(struct k_work *work)
 	struct glink_data *data = CONTAINER_OF(work, struct glink_data, work);
 	const struct glink_config *cfg = data->dev->config;
 	bool kick = false;
-	size_t avail;
 
 	/* The host indices are stale until the host rings us the first time */
 	if (atomic_get(&data->rx_ready) == 0) {
 		return;
 	}
 
-	while ((avail = rx_avail(data)) >= CMD_HDR_SIZE) {
+	for (;;) {
 		struct glink_channel *rx = NULL;
 		k_spinlock_key_t key = k_spin_lock(&data->lock);
-		size_t len = rx_cmd(data, avail, &kick, &rx);
+		/* Under the lock: the ISR consumes RX_DONEs from the same ring */
+		size_t avail = rx_avail(data);
+		size_t len = avail >= CMD_HDR_SIZE ? rx_cmd(data, avail, &kick, &rx) : 0U;
 
 		if (len != 0U) {
 			rx_advance(data, len);
