@@ -25,6 +25,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/barrier.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/sys_io.h>
 #include <zephyr/sys/util.h>
 
@@ -128,14 +129,42 @@ struct glink_data {
 	struct glink_channel ch[CONFIG_QCOM_GLINK_CHANNELS];
 };
 
+/*
+ * The FIFOs are uncached: copy them a word at a time, libc memcpy may go
+ * byte by byte. FIFO offsets are word aligned, the local buffer may not be.
+ */
+static void io_read(void *dst, mm_reg_t src, size_t len)
+{
+	uint8_t *d = dst;
+
+	for (; len >= 4U; len -= 4U, src += 4U, d += 4U) {
+		sys_put_le32(sys_read32(src), d);
+	}
+	for (; len > 0U; len--) {
+		*d++ = sys_read8(src++);
+	}
+}
+
+static void io_write(mm_reg_t dst, const void *src, size_t len)
+{
+	const uint8_t *s = src;
+
+	for (; len >= 4U; len -= 4U, dst += 4U, s += 4U) {
+		sys_write32(sys_get_le32(s), dst);
+	}
+	for (; len > 0U; len--) {
+		sys_write8(*s++, dst++);
+	}
+}
+
 static void fifo_read(struct glink_data *data, uint32_t off, void *dst, size_t len)
 {
 	size_t first;
 
 	off %= data->rx_size;
 	first = MIN(len, data->rx_size - off);
-	memcpy(dst, (void *)(data->rx_fifo + off), first);
-	memcpy((uint8_t *)dst + first, (void *)data->rx_fifo, len - first);
+	io_read(dst, data->rx_fifo + off, first);
+	io_read((uint8_t *)dst + first, data->rx_fifo, len - first);
 }
 
 static size_t rx_avail(struct glink_data *data)
@@ -188,8 +217,8 @@ static void fifo_write(struct glink_data *data, uint32_t *head, const void *src,
 {
 	size_t first = MIN(len, data->tx_size - *head);
 
-	memcpy((void *)(data->tx_fifo + *head), src, first);
-	memcpy((void *)data->tx_fifo, (const uint8_t *)src + first, len - first);
+	io_write(data->tx_fifo + *head, src, first);
+	io_write(data->tx_fifo, (const uint8_t *)src + first, len - first);
 	*head = (*head + len) % data->tx_size;
 }
 
