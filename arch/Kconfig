@@ -1049,6 +1049,12 @@ config ARCH_HAS_EXTRA_EXCEPTION_INFO
 config ARCH_HAS_GDBSTUB
 	bool
 
+config ARCH_HAS_GDBSTUB_INTERRUPT
+	bool
+	help
+	  The architecture implements arch_gdb_interrupt(), to enter the GDB
+	  stub from an interrupt handler.
+
 config ARCH_HAS_THREAD_LOCAL_STORAGE
 	bool
 
