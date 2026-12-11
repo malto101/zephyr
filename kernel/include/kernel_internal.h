@@ -162,6 +162,9 @@ struct gdb_ctx;
  * and synchronously communicate with gdb on host.
  */
 extern int z_gdb_main_loop(struct gdb_ctx *ctx);
+
+/* Whether a debugger is connected and has not detached. */
+bool z_gdb_attached(void);
 #endif /* CONFIG_GDBSTUB */
 
 #ifdef CONFIG_INSTRUMENT_THREAD_SWITCHING

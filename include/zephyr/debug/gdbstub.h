@@ -8,8 +8,10 @@
 #define ZEPHYR_INCLUDE_DEBUG_GDBSTUB_H_
 
 /* Map from CPU exceptions to GDB  */
+#define GDB_EXCEPTION_INTERRUPT             2UL
 #define GDB_EXCEPTION_INVALID_INSTRUCTION   4UL
 #define GDB_EXCEPTION_BREAKPOINT            5UL
+#define GDB_EXCEPTION_ABORT                 6UL
 #define GDB_EXCEPTION_MEMORY_FAULT          7UL
 #define GDB_EXCEPTION_DIVIDE_ERROR          8UL
 #define GDB_EXCEPTION_INVALID_MEMORY        11UL
