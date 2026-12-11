@@ -1412,6 +1412,21 @@ size_t arch_gdb_stop_info(struct gdb_ctx *ctx, char *buf, size_t buflen);
 void arch_gdb_resume_signal(struct gdb_ctx *ctx, uint8_t sig);
 
 /**
+ * @brief Get the registers of a thread that is not the stopped one.
+ *
+ * Fills @p ctx from the context the thread was switched out with, for
+ * arch_gdb_reg_readall() and arch_gdb_reg_readone(). It is not written
+ * back.
+ *
+ * @param[in]  thread Thread
+ * @param[out] ctx    GDB context to fill
+ *
+ * @retval true  @p ctx holds the registers of @p thread
+ * @retval false Not supported, or the thread runs on another CPU
+ */
+bool arch_gdb_thread_ctx(const struct k_thread *thread, struct gdb_ctx *ctx);
+
+/**
  * @brief Detach the debugger.
  *
  * Remove all breakpoints and watchpoints.
