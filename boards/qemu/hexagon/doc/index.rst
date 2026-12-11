@@ -299,6 +299,62 @@ Use LLDB to connect to the target. GDB does not support the Hexagon ISA:
    (lldb) b main
    (lldb) continue
 
+Debugging with the GDB stub
+---------------------------
+
+QEMU's debug server sees the HVM monitor and the guest as one CPU. The Zephyr
+:ref:`gdbstub` instead runs in the guest. The only UART then carries the remote
+protocol, so the console must be disabled:
+
+.. code-block:: cfg
+
+   CONFIG_GDBSTUB=y
+   CONFIG_GDBSTUB_SERIAL_BACKEND=y
+   CONFIG_UART_CONSOLE=n
+   CONFIG_EARLY_CONSOLE=n
+
+with ``zephyr,gdbstub-uart = &uart0;`` in the ``chosen`` node. The stub sends
+no register layout, so LLDB takes it from
+:zephyr_file:`arch/hexagon/core/lldb_target_definition.py`. Serve the UART on
+a TCP port and connect LLDB to it:
+
+.. code-block:: console
+
+   $ qemu-system-hexagon \
+       -machine virt -m 4G -display none -monitor none \
+       -bios path/to/hexagon-hypervisor/linux/loadlinux \
+       -device loader,file=build/zephyr/zephyr.elf \
+       -serial tcp::5678,server=on,wait=on
+   $ lldb build/zephyr/zephyr.elf
+   (lldb) settings set target.process.disable-memory-cache true
+   (lldb) settings set plugin.process.gdb-remote.target-definition-file \
+          $ZEPHYR_BASE/arch/hexagon/core/lldb_target_definition.py
+   (lldb) gdb-remote 5678
+   (lldb) process handle -p false SIGILL SIGEMT SIGSEGV SIGABRT
+
+The stub supports breakpoints, stepping, watchpoints and register writes, and
+stops on faults and fatal errors. It resumes only with ``c``, hence the
+``process handle``. Resuming at a faulting packet takes the fatal path; resume
+elsewhere, e.g. with ``thread return``, to go on.
+``tests/subsys/debug/gdbstub_lldb`` exercises these.
+
+HVM gives guests no debug registers, which leads to these limits:
+
+* Steps return with GSR.SS set
+  (:kconfig:option:`CONFIG_HEXAGON_GDBSTUB_HW_STEP`). Packets that trap, and
+  all packets with that option off, are stepped with temporary breakpoints
+  after the packet. A breakpoint inside a packet stops at the packet start.
+  Hardware breakpoints are software ones.
+* Watchpoints need :kconfig:option:`CONFIG_HEXAGON_MMU` and are emulated with
+  page protection, so other accesses to a watched 4KB page are slow. A hit
+  stops with SIGTRAP before the access. Under a monitor that cleans the whole
+  data cache for each ``vmcache`` call, such as minivm, a page that the timer
+  interrupt uses stalls the target. Pages of stacks, text and rodata cannot be
+  watched, nor any page with :kconfig:option:`CONFIG_USERSPACE`.
+* ``UPCYCLE`` and ``PKTCOUNT`` read as 0. The user SP of an event from user
+  mode is read-only.
+* ``thread return`` does not set the return value; write ``r0`` instead.
+
 References
 **********
 
