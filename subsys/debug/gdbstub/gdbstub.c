@@ -49,6 +49,7 @@ LOG_MODULE_REGISTER(gdbstub);
 #define GDB_ESCAPE_XOR      0x20U
 
 static bool not_first_start;
+static bool attached;
 static bool no_ack;
 
 /* Number of memory regions */
@@ -245,6 +246,11 @@ void arch_gdb_detach(void)
 __weak
 void arch_gdb_kill(void)
 {
+}
+
+bool z_gdb_attached(void)
+{
+	return attached;
 }
 
 /**
@@ -900,6 +906,7 @@ static bool gdb_resume(struct gdb_ctx *ctx, const uint8_t *action, enum gdb_loop
 static void gdb_detach(struct gdb_ctx *ctx, enum gdb_loop_state *state)
 {
 	arch_gdb_detach();
+	attached = false;
 	not_first_start = false;
 	no_ack = false;
 	(void)gdb_resume(ctx, (const uint8_t *)"c", state);
@@ -1019,6 +1026,7 @@ int z_gdb_main_loop(struct gdb_ctx *ctx)
 		}
 
 		ptr = buf;
+		attached = true;
 
 #ifdef CONFIG_GDBSTUB_TRACE
 		printk("gdbstub:%s got '%c'(0x%x) command\n", __func__, *ptr, *ptr);
