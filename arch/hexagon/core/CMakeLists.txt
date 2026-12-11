@@ -33,3 +33,11 @@ set_source_files_properties(hvx_context.S PROPERTIES
 
 zephyr_library_sources_ifdef(CONFIG_MMU mmu.c)
 zephyr_library_sources_ifdef(CONFIG_USERSPACE userspace.c user_mode_state.c)
+
+if(CONFIG_GEN_SW_ISR_TABLE)
+  if(CONFIG_DYNAMIC_INTERRUPTS)
+    zephyr_linker_sources(RWDATA swi_tables.ld)
+  else()
+    zephyr_linker_sources(RODATA swi_tables.ld)
+  endif()
+endif()
