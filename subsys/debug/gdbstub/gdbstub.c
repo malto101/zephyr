@@ -41,6 +41,19 @@ LOG_MODULE_REGISTER(gdbstub);
 /* The whole system is one process for LLDB */
 #define GDB_LLDB_PID        1
 
+/* Thread ID of the boot context, before the kernel runs a thread */
+#define GDB_TID_BOOT        1U
+
+/* Hg thread IDs for any thread and all threads */
+#define GDB_TID_ANY         0U
+#define GDB_TID_ALL         UINTPTR_MAX
+
+/* Room for one ",<tid>" in a qfThreadInfo reply */
+#define GDB_TID_ENTRY_SZ    (sizeof(",") + (2U * sizeof(uintptr_t)))
+
+/* Room for a thread state in qThreadExtraInfo */
+#define GDB_THREAD_STATE_SZ 32U
+
 /* Exit reply for SIGKILL */
 #define GDB_REPLY_KILLED    "X09"
 
@@ -51,6 +64,8 @@ LOG_MODULE_REGISTER(gdbstub);
 static bool not_first_start;
 static bool attached;
 static bool no_ack;
+/* Thread selected with Hg, NULL for the stopped one */
+static struct k_thread *sel_thread;
 
 /* Number of memory regions */
 __weak const size_t gdb_mem_num_regions;
@@ -248,9 +263,86 @@ void arch_gdb_kill(void)
 {
 }
 
+__weak
+bool arch_gdb_thread_ctx(const struct k_thread *thread, struct gdb_ctx *ctx)
+{
+	ARG_UNUSED(thread);
+	ARG_UNUSED(ctx);
+
+	return false;
+}
+
 bool z_gdb_attached(void)
 {
 	return attached;
+}
+
+/* Thread IDs are thread addresses */
+static uintptr_t gdb_tid(const struct k_thread *thread)
+{
+	return (thread != NULL) ? (uintptr_t)thread : GDB_TID_BOOT;
+}
+
+/* Thread with the given ID, NULL if not found */
+static struct k_thread *gdb_thread_find(uintptr_t tid)
+{
+	struct k_thread *cur = _current;
+
+	if (tid == gdb_tid(cur)) {
+		return cur;
+	}
+
+#ifdef CONFIG_THREAD_MONITOR
+	/*
+	 * The stopped thread may hold the lock of k_thread_foreach(); walk
+	 * the list directly. Nothing runs while the stub does.
+	 */
+	for (struct k_thread *t = _kernel.threads; t != NULL; t = t->next_thread) {
+		if ((uintptr_t)t == tid) {
+			return t;
+		}
+	}
+#endif
+
+	return NULL;
+}
+
+/* "thread:<tid>;hexname:<name>;" */
+static size_t gdb_thread_pairs(const struct k_thread *thread, char *buf, size_t len)
+{
+	static const char hexname[] = "hexname:";
+	const char *name = NULL;
+	size_t name_len;
+	size_t n;
+	int ret;
+
+	ret = snprintf(buf, len, "thread:%" PRIxPTR ";", gdb_tid(thread));
+	if ((ret < 0) || ((size_t)ret >= len)) {
+		return 0;
+	}
+	n = ret;
+
+	if (thread != NULL) {
+		name = k_thread_name_get((k_tid_t)thread);
+	}
+
+	if ((name == NULL) || (name[0] == '\0')) {
+		return n;
+	}
+
+	/* Prefix, two hex digits per character, ';' and the NUL */
+	name_len = strlen(name);
+	if ((len - n) < (sizeof(hexname) + (2U * name_len) + 1U)) {
+		return n;
+	}
+
+	memcpy(buf + n, hexname, sizeof(hexname) - 1U);
+	n += sizeof(hexname) - 1U;
+	n += gdb_bin2hex((const uint8_t *)name, name_len, buf + n, len - n);
+	buf[n] = ';';
+	n++;
+
+	return n;
 }
 
 /**
@@ -613,26 +705,39 @@ out:
 	return ret;
 }
 
+/* Stop reply "T <signal> thread:<tid>;...", returns its length or 0 */
+static size_t gdb_stop_reply(const struct k_thread *thread, uint8_t sig, uint8_t *buf,
+			     size_t len)
+{
+	size_t size;
+
+	*buf = 'T';
+	size = gdb_bin2hex(&sig, 1, buf + 1, len - 1);
+	if (size == 0) {
+		return 0;
+	}
+
+	/* Related to 'T' */
+	size++;
+
+	return size + gdb_thread_pairs(thread, (char *)buf + size, len - size);
+}
+
 /**
  * Send a stop reply packet "T <signal> [key:value;]..."
  */
 static int gdb_send_exception(struct gdb_ctx *ctx, uint8_t *buf, size_t len)
 {
-	uint8_t exception = ctx->exception;
 	size_t size;
 
 #ifdef CONFIG_GDBSTUB_TRACE
-	printk("gdbstub:%s exception=0x%x\n", __func__, exception);
+	printk("gdbstub:%s exception=0x%x\n", __func__, ctx->exception);
 #endif
 
-	*buf = 'T';
-	size = gdb_bin2hex(&exception, 1, buf + 1, len - 1);
+	size = gdb_stop_reply(_current, ctx->exception, buf, len);
 	if (size == 0) {
 		return -1;
 	}
-
-	/* Related to 'T' */
-	size++;
 
 	size += arch_gdb_stop_info(ctx, (char *)buf + size, len - size);
 
@@ -847,7 +952,85 @@ static bool gdb_lldb_q_packet(uint8_t *buf, size_t len)
 	return false;
 }
 
-static void gdb_q_packet(uint8_t *buf, size_t len, enum gdb_loop_state *next_state)
+/* qThreadExtraInfo,<tid>: the thread state */
+static void gdb_qthread_extra_info(struct k_thread *t, uint8_t *buf, size_t len)
+{
+	char state[GDB_THREAD_STATE_SZ];
+	const char *str = "stopped";
+
+	if (t != _current) {
+		str = k_thread_state_str(t, state, sizeof(state));
+		/* No state bit set, e.g. idle, which is never queued */
+		if (str[0] == '\0') {
+			str = "ready";
+		}
+	}
+
+	gdb_send_packet(buf, gdb_bin2hex((const uint8_t *)str, strlen(str), buf, len));
+}
+
+/* qfThreadInfo, qsThreadInfo, qC, qThreadStopInfo and qThreadExtraInfo */
+static bool gdb_qthread(struct gdb_ctx *ctx, uint8_t *buf, size_t len)
+{
+	static const char stop_info[] = "qThreadStopInfo";
+	static const char extra_info[] = "qThreadExtraInfo,";
+	char *out = (char *)buf;
+	struct k_thread *t;
+	size_t n;
+
+	if (gdb_cmd_is(buf, "qfThreadInfo")) {
+		n = snprintf(out, len, "m%" PRIxPTR, gdb_tid(_current));
+#ifdef CONFIG_THREAD_MONITOR
+		for (t = _kernel.threads; t != NULL; t = t->next_thread) {
+			if ((t != _current) && ((len - n) > GDB_TID_ENTRY_SZ)) {
+				n += snprintf(out + n, len - n, ",%" PRIxPTR, (uintptr_t)t);
+			}
+		}
+#endif
+		gdb_send_packet(buf, n);
+		return true;
+	}
+
+	if (gdb_cmd_is(buf, "qsThreadInfo")) {
+		/* All threads were in the qfThreadInfo reply */
+		gdb_send_str("l");
+		return true;
+	}
+
+	if (strcmp(out, "qC") == 0) {
+		snprintf(out, len, "QC%" PRIxPTR, gdb_tid(_current));
+		gdb_send_str(out);
+		return true;
+	}
+
+	if (gdb_cmd_is(buf, stop_info)) {
+		t = gdb_thread_find(strtoul(out + sizeof(stop_info) - 1, NULL, 16));
+		if (t == NULL) {
+			gdb_send_str(GDB_ERROR_GENERAL);
+		} else if (t == _current) {
+			gdb_send_exception(ctx, buf, len);
+		} else {
+			/* Not stopped by a signal */
+			gdb_send_packet(buf, gdb_stop_reply(t, 0, buf, len));
+		}
+		return true;
+	}
+
+	if (gdb_cmd_is(buf, extra_info)) {
+		t = gdb_thread_find(strtoul(out + sizeof(extra_info) - 1, NULL, 16));
+		if (t == NULL) {
+			gdb_send_str(GDB_ERROR_GENERAL);
+		} else {
+			gdb_qthread_extra_info(t, buf, len);
+		}
+		return true;
+	}
+
+	return false;
+}
+
+static void gdb_q_packet(struct gdb_ctx *ctx, uint8_t *buf, size_t len,
+			 enum gdb_loop_state *next_state)
 {
 	if (gdb_qsupported(buf, len, next_state)) {
 		return;
@@ -858,6 +1041,10 @@ static void gdb_q_packet(uint8_t *buf, size_t len, enum gdb_loop_state *next_sta
 	}
 
 	if (gdb_qxfer_memory_map(buf, len)) {
+		return;
+	}
+
+	if (gdb_qthread(ctx, buf, len)) {
 		return;
 	}
 
@@ -959,6 +1146,35 @@ static int gdb_unescape(uint8_t *data, size_t len)
 	return n;
 }
 
+/* Registers of the thread selected with Hg */
+static bool gdb_sel_ctx(struct gdb_ctx *ctx, struct gdb_ctx **out)
+{
+	static struct gdb_ctx thread_ctx;
+
+	if (sel_thread == NULL) {
+		*out = ctx;
+		return true;
+	}
+
+	*out = &thread_ctx;
+	return arch_gdb_thread_ctx(sel_thread, &thread_ctx);
+}
+
+/* Hg<tid>: select the thread for register access */
+static void gdb_select_thread(const uint8_t *tid)
+{
+	uintptr_t id = strtoul((const char *)tid, NULL, 16);
+	struct k_thread *t = gdb_thread_find(id);
+
+	if ((t == NULL) && (id != GDB_TID_ANY) && (id != GDB_TID_ALL)) {
+		gdb_send_str(GDB_ERROR_GENERAL);
+		return;
+	}
+
+	sel_thread = (t == _current) ? NULL : t;
+	gdb_send_str("OK");
+}
+
 /**
  * Synchronously communicate with gdb on the host
  */
@@ -972,6 +1188,7 @@ int z_gdb_main_loop(struct gdb_ctx *ctx)
 	enum gdb_loop_state state;
 
 	state = GDB_LOOP_RECEIVING;
+	sel_thread = NULL;
 
 	/* Only send exception if this is not the first
 	 * GDB break.
@@ -1008,6 +1225,7 @@ int z_gdb_main_loop(struct gdb_ctx *ctx)
 		uintptr_t addr;
 		uint32_t type;
 		int ret;
+		struct gdb_ctx *rctx;
 
 		ret = gdb_get_packet(buf, sizeof(buf), &pkt_len);
 		if ((ret == -1) || (ret == -2)) {
@@ -1139,7 +1357,8 @@ int z_gdb_main_loop(struct gdb_ctx *ctx)
 		 * Format: g
 		 */
 		case 'g':
-			pkt_len = arch_gdb_reg_readall(ctx, buf, sizeof(buf));
+			CHECK_ERROR(!gdb_sel_ctx(ctx, &rctx));
+			pkt_len = arch_gdb_reg_readall(rctx, buf, sizeof(buf));
 			CHECK_ERROR(pkt_len == 0);
 			gdb_send_packet(buf, pkt_len);
 			break;
@@ -1149,6 +1368,8 @@ int z_gdb_main_loop(struct gdb_ctx *ctx)
 		 * Format: G XX...
 		 */
 		case 'G':
+			/* Other threads are read-only */
+			CHECK_ERROR(sel_thread != NULL);
 			pkt_len = arch_gdb_reg_writeall(ctx, ptr, pkt_len - 1);
 			CHECK_ERROR(pkt_len == 0);
 			gdb_send_packet("OK", 2);
@@ -1162,7 +1383,8 @@ int z_gdb_main_loop(struct gdb_ctx *ctx)
 			CHECK_UINT(addr);
 
 			/* Read Register */
-			pkt_len = arch_gdb_reg_readone(ctx, buf, sizeof(buf), addr);
+			CHECK_ERROR(!gdb_sel_ctx(ctx, &rctx));
+			pkt_len = arch_gdb_reg_readone(rctx, buf, sizeof(buf), addr);
 			CHECK_ERROR(pkt_len == 0);
 			gdb_send_packet(buf, pkt_len);
 			break;
@@ -1174,6 +1396,7 @@ int z_gdb_main_loop(struct gdb_ctx *ctx)
 		case 'P':
 			CHECK_UINT(addr);
 			CHECK_SYMBOL('=');
+			CHECK_ERROR(sel_thread != NULL);
 
 			pkt_len = arch_gdb_reg_writeone(ctx, ptr, strlen(ptr), addr);
 			CHECK_ERROR(pkt_len == 0);
@@ -1212,6 +1435,28 @@ int z_gdb_main_loop(struct gdb_ctx *ctx)
 			break;
 
 
+		/*
+		 * Select the thread for register access. Resume always
+		 * applies to all threads.
+		 * Format: Hg tid, Hc tid
+		 */
+		case 'H':
+			if (*ptr == 'g') {
+				gdb_select_thread(ptr + 1);
+			} else {
+				gdb_send_str("OK");
+			}
+			break;
+
+		/*
+		 * Is the thread alive
+		 * Format: T tid
+		 */
+		case 'T':
+			CHECK_UINT(addr);
+			gdb_send_str((gdb_thread_find(addr) != NULL) ? "OK" : GDB_ERROR_GENERAL);
+			break;
+
 		/* What cause the pause  */
 		case '?':
 			gdb_send_exception(ctx, buf, sizeof(buf));
@@ -1221,7 +1466,7 @@ int z_gdb_main_loop(struct gdb_ctx *ctx)
 		case 'q':
 			__fallthrough;
 		case 'Q':
-			gdb_q_packet(buf, sizeof(buf), &state);
+			gdb_q_packet(ctx, buf, sizeof(buf), &state);
 			break;
 
 		/* v packets */
