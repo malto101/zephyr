@@ -165,6 +165,12 @@ extern int z_gdb_main_loop(struct gdb_ctx *ctx);
 
 /* Whether a debugger is connected and has not detached. */
 bool z_gdb_attached(void);
+
+/* Stop for the debugger from an interrupt handler, on Ctrl-C. */
+void z_gdb_break_in(void);
+
+/* Ctrl-C, sent by the debugger to stop the target */
+#define GDB_CTRL_C 0x03U
 #endif /* CONFIG_GDBSTUB */
 
 #ifdef CONFIG_INSTRUMENT_THREAD_SWITCHING

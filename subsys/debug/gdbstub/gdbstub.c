@@ -277,6 +277,19 @@ bool z_gdb_attached(void)
 	return attached;
 }
 
+#ifdef CONFIG_GDBSTUB_INTERRUPT
+void z_gdb_break_in(void)
+{
+	/* A debugger connecting while the target runs gets no stop reply. */
+	if (!attached) {
+		not_first_start = false;
+		no_ack = false;
+	}
+
+	arch_gdb_interrupt();
+}
+#endif
+
 /* Thread IDs are thread addresses */
 static uintptr_t gdb_tid(const struct k_thread *thread)
 {
@@ -1517,7 +1530,22 @@ int gdb_init(void)
 	return 0;
 }
 
-#ifdef CONFIG_GDBSTUB_ENTER_IMMEDIATELY
+#if defined(CONFIG_GDBSTUB_ENTER_IMMEDIATELY) || defined(CONFIG_GDBSTUB_INTERRUPT)
+/* With GDBSTUB_INTERRUPT alone, wait for the debugger without stopping. */
+static int gdb_sys_init(void)
+{
+	if (IS_ENABLED(CONFIG_GDBSTUB_ENTER_IMMEDIATELY)) {
+		return gdb_init();
+	}
+
+	if (z_gdb_backend_init() == -1) {
+		LOG_ERR("Could not initialize gdbstub backend.");
+		return -1;
+	}
+
+	return 0;
+}
+
 #ifdef CONFIG_XTENSA
 /*
  * Interrupt stacks are being setup during init and are not
@@ -1527,8 +1555,8 @@ int gdb_init(void)
  * using the correct interrupt stack and will result in
  * double exception.
  */
-SYS_INIT(gdb_init, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT);
+SYS_INIT(gdb_sys_init, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT);
 #else
-SYS_INIT(gdb_init, PRE_KERNEL_2, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT);
+SYS_INIT(gdb_sys_init, PRE_KERNEL_2, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT);
 #endif
 #endif

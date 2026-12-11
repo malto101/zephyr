@@ -1427,6 +1427,15 @@ void arch_gdb_resume_signal(struct gdb_ctx *ctx, uint8_t sig);
 bool arch_gdb_thread_ctx(const struct k_thread *thread, struct gdb_ctx *ctx);
 
 /**
+ * @brief Enter the GDB stub from an interrupt handler.
+ *
+ * Stops with GDB_EXCEPTION_INTERRUPT in the context the interrupt
+ * preempted, and returns when the debugger resumes it. Only used with
+ * @kconfig{CONFIG_GDBSTUB_INTERRUPT}.
+ */
+void arch_gdb_interrupt(void);
+
+/**
  * @brief Detach the debugger.
  *
  * Remove all breakpoints and watchpoints.
