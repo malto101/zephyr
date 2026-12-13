@@ -16,6 +16,9 @@
 #ifdef CONFIG_HEXAGON_MMU
 #include <hexagon_mmu.h>
 #endif
+#ifdef CONFIG_HEXAGON_HVX
+#include <hexagon_hvx.h>
+#endif
 
 #define GSR_CAUSE      GENMASK(7, 0)
 #define GSR_IE         BIT(30)
@@ -194,10 +197,17 @@ static uint32_t packet_start(uint32_t addr)
 #ifdef CONFIG_HEXAGON_MMU
 #define LINEAR_PAGE_SHIFT 12U
 #define LINEAR_VPN        GENMASK(19, 0)
+#define LINEAR_SIZE       GENMASK(23, 20)
+#define LINEAR_PPN        GENMASK(23, 0)
 
 static uint32_t linear_base(const struct hexagon_linear_entry *e)
 {
 	return FIELD_GET(LINEAR_VPN, e->high) << LINEAR_PAGE_SHIFT;
+}
+
+static uint32_t linear_block(uint32_t size_class)
+{
+	return KB(4) << (2U * size_class);
 }
 
 static bool text_writable;
@@ -312,6 +322,343 @@ static void bps_remove(void)
 		}
 	}
 }
+
+#if defined(CONFIG_HEXAGON_MMU) && !defined(CONFIG_USERSPACE)
+#define MAX_WATCHPOINTS 4U
+/* A watchpoint is at most a page, so spans at most two */
+#define MAX_WATCH_PAGES (2U * MAX_WATCHPOINTS)
+#define WATCH_PAGE      CONFIG_MMU_PAGE_SIZE
+/* Splitting an entry around a page takes at most 3 blocks per size */
+#define WATCH_SPLITS    (MAX_WATCH_PAGES * 3U * __HVM_LINEAR_SIZE_16MB)
+#define XWRU_ALL        (__HVM_LINEAR_X | __HVM_LINEAR_W | __HVM_LINEAR_R | __HVM_LINEAR_U)
+
+/* The largest access, whose start BADVA is aligned to its size */
+#ifdef CONFIG_HEXAGON_HVX
+#define MAX_ACCESS HEXAGON_HVX_VLEN
+#else
+#define MAX_ACCESS sizeof(uint64_t)
+#endif
+
+struct hexagon_gdb_wp {
+	uint32_t addr;
+	uint32_t len;
+	uint8_t type;
+};
+
+static struct hexagon_gdb_wp watchpoints[MAX_WATCHPOINTS];
+/* Watched pages, then the splits of their kernel map entries, then a chain */
+static struct hexagon_linear_entry watch_map[MAX_WATCH_PAGES + WATCH_SPLITS + 1U] __aligned(8);
+static size_t watch_pages;
+static bool watch_installed;
+/* The watchpoint reported by the current stop */
+static const struct hexagon_gdb_wp *stop_wp;
+
+/* Map addr like kernel map entry k does, in a block of size class sz */
+static void watch_entry_set(struct hexagon_linear_entry *e, const struct hexagon_linear_entry *k,
+			    uint32_t addr, uint32_t sz, uint32_t xwru)
+{
+	uint32_t ppn = FIELD_GET(LINEAR_PPN, k->low) +
+		       ((addr - linear_base(k)) >> LINEAR_PAGE_SHIFT);
+
+	e->low = (k->low & ~LINEAR_PPN) | ppn;
+	e->high = (k->high & ~(LINEAR_VPN | LINEAR_SIZE)) | FIELD_PREP(LINEAR_SIZE, sz) |
+		  (addr >> LINEAR_PAGE_SHIFT);
+	hexagon_linear_entry_set_xwru(e, hexagon_linear_entry_xwru(k) & xwru);
+}
+
+static bool watch_block_free(uint32_t addr, uint32_t size)
+{
+	for (size_t i = 0; i < watch_pages; i++) {
+		if ((linear_base(&watch_map[i]) - addr) < size) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+static int watch_split(size_t *n, const struct hexagon_linear_entry *k)
+{
+	uint32_t end = hexagon_linear_entry_end(k);
+	uint32_t addr = linear_base(k);
+
+	while (addr != end) {
+		uint32_t sz = FIELD_GET(LINEAR_SIZE, k->high);
+
+		while ((sz > 0U) && (!IS_ALIGNED(addr, linear_block(sz)) ||
+				     !watch_block_free(addr, linear_block(sz)))) {
+			sz--;
+		}
+
+		if (watch_block_free(addr, linear_block(sz))) {
+			/* Keep room for the chain */
+			if (*n == (ARRAY_SIZE(watch_map) - 1U)) {
+				return -1;
+			}
+
+			watch_entry_set(&watch_map[*n], k, addr, sz, XWRU_ALL);
+			(*n)++;
+		}
+		addr += linear_block(sz);
+	}
+
+	return 0;
+}
+
+static int watch_build(void)
+{
+	size_t n;
+
+	watch_pages = 0U;
+
+	for (size_t i = 0; i < ARRAY_SIZE(watchpoints); i++) {
+		const struct hexagon_gdb_wp *wp = &watchpoints[i];
+		/* Write watchpoints leave the page readable */
+		uint32_t xwru = (wp->type == WP_WRITE) ? __HVM_LINEAR_R : 0U;
+
+		for (uint32_t page = ROUND_DOWN(wp->addr, WATCH_PAGE); page < (wp->addr + wp->len);
+		     page += WATCH_PAGE) {
+			n = 0U;
+			while ((n < watch_pages) && (linear_base(&watch_map[n]) != page)) {
+				n++;
+			}
+
+			if (n == watch_pages) {
+				const struct hexagon_linear_entry *k =
+					hexagon_linear_lookup(hexagon_kernel_map, page);
+
+				watch_entry_set(&watch_map[n], k, page, __HVM_LINEAR_SIZE_4KB,
+						xwru);
+				watch_pages++;
+			} else {
+				uint32_t old = hexagon_linear_entry_xwru(&watch_map[n]);
+
+				hexagon_linear_entry_set_xwru(&watch_map[n], old & xwru);
+			}
+		}
+	}
+
+	if (watch_pages == 0U) {
+		return 0;
+	}
+
+	n = watch_pages;
+	for (size_t i = 0; i < watch_pages; i++) {
+		const struct hexagon_linear_entry *k =
+			hexagon_linear_lookup(hexagon_kernel_map, linear_base(&watch_map[i]));
+		bool done = false;
+
+		for (size_t j = 0; (j < i) && !done; j++) {
+			done = hexagon_linear_lookup(hexagon_kernel_map,
+						     linear_base(&watch_map[j])) == k;
+		}
+
+		if (!done && (watch_split(&n, k) != 0)) {
+			return -1;
+		}
+	}
+
+	hexagon_linear_entry_set_chain(&watch_map[n], hexagon_kernel_map);
+
+	return 0;
+}
+
+static void watch_install(void)
+{
+	if (watch_pages != 0U) {
+		watch_installed = hexagon_vm_newmap(watch_map, VM_TRANS_TYPE_LINEAR,
+						    VM_TLB_INVALIDATE_TRUE) == 0;
+	}
+}
+
+static void watch_uninstall(void)
+{
+	if (watch_installed) {
+		(void)hexagon_vm_newmap(hexagon_kernel_map, VM_TRANS_TYPE_LINEAR,
+					VM_TLB_INVALIDATE_TRUE);
+		watch_installed = false;
+	}
+}
+
+static bool overlaps(uint32_t page, uintptr_t start, size_t size)
+{
+	return (page < (start + size)) && (start < (page + WATCH_PAGE));
+}
+
+static bool watch_page_ok(uint32_t page)
+{
+	uintptr_t image = ROUND_UP(MAX((uintptr_t)__text_region_end,
+				       (uintptr_t)__rodata_region_end), WATCH_PAGE);
+
+	if ((page < image) || (hexagon_linear_lookup(hexagon_kernel_map, page) == NULL)) {
+		return false;
+	}
+
+	for (size_t i = 0; i < CONFIG_MP_MAX_NUM_CPUS; i++) {
+		if (overlaps(page, (uintptr_t)K_KERNEL_STACK_BUFFER(z_interrupt_stacks[i]),
+			     K_KERNEL_STACK_SIZEOF(z_interrupt_stacks[i]))) {
+			return false;
+		}
+	}
+
+#ifdef CONFIG_THREAD_MONITOR
+	for (struct k_thread *t = _kernel.threads; t != NULL; t = t->next_thread) {
+		if (overlaps(page, t->stack_info.start, t->stack_info.size)) {
+			return false;
+		}
+	}
+#else
+	if (overlaps(page, _current->stack_info.start, _current->stack_info.size)) {
+		return false;
+	}
+#endif
+
+	return true;
+}
+
+static struct hexagon_gdb_wp *watch_find(uint8_t type, uint32_t addr, uint32_t len)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(watchpoints); i++) {
+		struct hexagon_gdb_wp *wp = &watchpoints[i];
+
+		if ((wp->len == len) && (wp->addr == addr) && (wp->type == type)) {
+			return wp;
+		}
+	}
+
+	return NULL;
+}
+
+static int watch_add(uint8_t type, uint32_t addr, uint32_t len)
+{
+	struct hexagon_gdb_wp *slot;
+	uint8_t align;
+
+	if ((len == 0U) || (len > WATCH_PAGE) || !gdb_mem_can_write(addr, len, &align) ||
+	    !watch_page_ok(ROUND_DOWN(addr, WATCH_PAGE)) ||
+	    !watch_page_ok(ROUND_DOWN(addr + len - 1U, WATCH_PAGE))) {
+		return BP_ERROR;
+	}
+
+	if (watch_find(type, addr, len) != NULL) {
+		return BP_OK;
+	}
+
+	/* A free slot */
+	slot = watch_find(0U, 0U, 0U);
+	if (slot == NULL) {
+		return BP_ERROR;
+	}
+
+	slot->addr = addr;
+	slot->len = len;
+	slot->type = type;
+
+	if (watch_build() != 0) {
+		*slot = (struct hexagon_gdb_wp){0};
+		(void)watch_build();
+		return BP_ERROR;
+	}
+
+	return BP_OK;
+}
+
+static int watch_remove(uint8_t type, uint32_t addr, uint32_t len)
+{
+	struct hexagon_gdb_wp *wp = watch_find(type, addr, len);
+
+	if (wp == NULL) {
+		return BP_ERROR;
+	}
+
+	*wp = (struct hexagon_gdb_wp){0};
+
+	/* Fewer pages need no more splits. */
+	(void)watch_build();
+
+	return BP_OK;
+}
+
+/* The watchpoint a protection fault at badva hits, if any */
+static const struct hexagon_gdb_wp *watch_hit(uint32_t cause, uint32_t badva)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(watchpoints); i++) {
+		const struct hexagon_gdb_wp *wp = &watchpoints[i];
+		bool type_ok = (wp->type == WP_ACCESS) ||
+			       ((wp->type == WP_WRITE) && (cause == CAUSE_NO_WRITE)) ||
+			       ((wp->type == WP_READ) && (cause == CAUSE_NO_READ));
+		/* The access may reach the end of its MAX_ACCESS block. */
+		bool in = (badva < (wp->addr + wp->len)) &&
+			  (wp->addr < (ROUND_DOWN(badva, MAX_ACCESS) + MAX_ACCESS));
+
+		if ((wp->len != 0U) && type_ok && in) {
+			return wp;
+		}
+	}
+
+	return NULL;
+}
+
+static bool watch_page(uint32_t badva)
+{
+	for (size_t i = 0; i < watch_pages; i++) {
+		if (linear_base(&watch_map[i]) == ROUND_DOWN(badva, WATCH_PAGE)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+#else
+#define MAX_WATCHPOINTS 0U
+
+struct hexagon_gdb_wp {
+	uint32_t addr;
+	uint8_t type;
+};
+
+static const struct hexagon_gdb_wp *const stop_wp;
+static const bool watch_installed;
+
+static inline void watch_install(void)
+{
+}
+
+static inline void watch_uninstall(void)
+{
+}
+
+static inline int watch_add(uint8_t type, uint32_t addr, uint32_t len)
+{
+	ARG_UNUSED(type);
+	ARG_UNUSED(addr);
+	ARG_UNUSED(len);
+
+	return BP_UNSUPPORTED;
+}
+
+static inline int watch_remove(uint8_t type, uint32_t addr, uint32_t len)
+{
+	return watch_add(type, addr, len);
+}
+
+static inline const struct hexagon_gdb_wp *watch_hit(uint32_t cause, uint32_t badva)
+{
+	ARG_UNUSED(cause);
+	ARG_UNUSED(badva);
+
+	return NULL;
+}
+
+static inline bool watch_page(uint32_t badva)
+{
+	ARG_UNUSED(badva);
+
+	return false;
+}
+
+#endif
 
 static struct hexagon_gdb_bp *bp_find(struct hexagon_gdb_bp *bps, size_t count, uint32_t addr)
 {
@@ -616,7 +963,11 @@ static void regs_to_ctx(struct event_context *ctx)
 /* Report a stop at pc and run the debugger loop */
 static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 {
+	uint32_t stop_pc = pc;
+	bool watch_defer;
+
 	in_stub = true;
+	watch_uninstall();
 	text_set_writable(true);
 	step_remove();
 	bps_remove();
@@ -632,7 +983,8 @@ static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 	regs_to_ctx(ctx);
 	pc = debug_ctx.regs[HEXAGON_GDB_PC];
 
-	if (step_pending || bp_site(pc)) {
+	watch_defer = (stop_wp != NULL) && (pc == stop_pc);
+	if (step_pending || bp_site(pc) || watch_defer) {
 		if (step_insert(pc) && !packet_traps(pc)) {
 			step_saved_ie = ctx->gsr & GSR_IE;
 			ctx->gsr &= ~GSR_IE;
@@ -643,6 +995,9 @@ static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 
 	bps_insert(pc);
 	text_set_writable(false);
+	if (!watch_defer) {
+		watch_install();
+	}
 	in_stub = false;
 }
 
@@ -655,7 +1010,25 @@ static void step_over_done(struct event_context *ctx, uint32_t pc)
 	step_silent = false;
 	bps_insert(0U);
 	text_set_writable(false);
+	watch_install();
 	ctx->gelr = pc;
+}
+
+static void watch_step_over(struct event_context *ctx)
+{
+	uint32_t pc = ctx->gelr;
+
+	watch_uninstall();
+	if (step_bp_count == 0U) {
+		regs_from_ctx(ctx, pc);
+		if (step_insert(pc) && !packet_traps(pc)) {
+			step_saved_ie = ctx->gsr & GSR_IE;
+			ctx->gsr &= ~GSR_IE;
+		}
+
+		step_silent = step_bp_count > 0U;
+	}
+	text_set_writable(false);
 }
 
 bool z_hexagon_gdb_trap(struct event_context *ctx)
@@ -738,6 +1111,8 @@ static bool fault_stop(struct event_context *ctx, unsigned int sig)
 bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx)
 {
 	uint32_t cause = FIELD_GET(GSR_CAUSE, ctx->gsr);
+	unsigned int sig;
+	bool handled;
 
 	if (!stub_ready || in_stub) {
 		return false;
@@ -749,7 +1124,28 @@ bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx)
 		return false;
 	}
 
-	return fault_stop(ctx, fault_signal(event_num, cause));
+	sig = fault_signal(event_num, cause);
+	if (watch_installed && (event_num == HEXAGON_EVENT_GENERAL_EXCEPTION) &&
+	    ((cause == CAUSE_NO_READ) || (cause == CAUSE_NO_WRITE)) && watch_page(ctx->badva)) {
+		const struct hexagon_gdb_wp *wp = watch_hit(cause, ctx->badva);
+
+		if (wp == NULL) {
+			watch_step_over(ctx);
+			return true;
+		}
+
+#if MAX_WATCHPOINTS > 0
+		stop_wp = wp;
+#endif
+		sig = GDB_EXCEPTION_BREAKPOINT;
+	}
+
+	handled = fault_stop(ctx, sig);
+#if MAX_WATCHPOINTS > 0
+	stop_wp = NULL;
+#endif
+
+	return handled;
 }
 
 void z_hexagon_gdb_abort(unsigned int reason)
@@ -833,7 +1229,10 @@ int arch_gdb_add_breakpoint(struct gdb_ctx *ctx, uint8_t type, uintptr_t addr, u
 	uint8_t align;
 
 	ARG_UNUSED(ctx);
-	ARG_UNUSED(kind);
+
+	if ((type >= WP_WRITE) && (type <= WP_ACCESS)) {
+		return watch_add(type, addr, kind);
+	}
 
 	/* HVM has no debug registers, so hardware breakpoints are software ones */
 	if ((type != BP_SW) && (type != BP_HW)) {
@@ -874,7 +1273,10 @@ int arch_gdb_remove_breakpoint(struct gdb_ctx *ctx, uint8_t type, uintptr_t addr
 	struct hexagon_gdb_bp *bp;
 
 	ARG_UNUSED(ctx);
-	ARG_UNUSED(kind);
+
+	if ((type >= WP_WRITE) && (type <= WP_ACCESS)) {
+		return watch_remove(type, addr, kind);
+	}
 
 	if ((type != BP_SW) && (type != BP_HW)) {
 		return BP_UNSUPPORTED;
