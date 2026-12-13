@@ -18,8 +18,23 @@
 #define GSR_IE         BIT(30)
 #define GSR_UM         BIT(31)
 
-/* trap0 immediate of lldb breakpoints */
+/* HVM general exception causes, GSR.CAUSE */
+#define CAUSE_BUS_ERROR     0x01U
+#define CAUSE_FETCH_NO_X    0x11U
+#define CAUSE_FETCH_NO_UX   0x12U
+#define CAUSE_PC_MISALIGNED 0x1eU
+#define CAUSE_MISALIGNED_LD 0x20U
+#define CAUSE_MISALIGNED_ST 0x21U
+#define CAUSE_NO_READ       0x22U
+#define CAUSE_NO_WRITE      0x23U
+#define CAUSE_NO_UREAD      0x24U
+#define CAUSE_NO_UWRITE     0x25U
+#define CAUSE_STACK_LIMIT   0x27U
+
+/* trap0 immediates of lldb breakpoints and fatal error stops */
 #define BREAK_CAUSE 0xdbU
+#define ABORT_CAUSE 0xdcU
+#define GDB_SIGABRT 6U
 
 /* Packet parse bits, 15:14 of each instruction word */
 #define PARSE_MASK     GENMASK(15, 14)
@@ -98,6 +113,10 @@ static bool step_pending;
 static uint32_t step_saved_ie;
 /* Stopped in user mode, with the SP in GOSP */
 static bool stop_user;
+/* arch_gdb_init() has run */
+static bool stub_ready;
+/* Signal of the last resume packet */
+static uint8_t resume_sig;
 
 const struct gdb_mem_region gdb_mem_region_array[] = {
 	{
@@ -465,26 +484,15 @@ static void regs_to_ctx(struct event_context *ctx)
 			 : : "r"(ctrl[0]), "r"(ctrl[1]));
 }
 
-bool z_hexagon_gdb_trap(struct event_context *ctx)
+/* Report a stop at pc and run the debugger loop */
+static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 {
-	uint32_t pc = ctx->gelr;
-	uint32_t trap_pc = pc - sizeof(uint32_t);
-
-	if ((FIELD_GET(GSR_CAUSE, ctx->gsr)) != BREAK_CAUSE) {
-		return false;
-	}
-
-	if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), trap_pc) != NULL) ||
-	    (bp_find(step_bps, step_bp_count, trap_pc) != NULL)) {
-		pc = trap_pc;
-	}
-
 	step_remove();
 	ctx->gsr |= step_saved_ie;
 	step_saved_ie = 0U;
 	regs_from_ctx(ctx, pc);
 
-	debug_ctx.exception = GDB_EXCEPTION_BREAKPOINT;
+	debug_ctx.exception = sig;
 	step_pending = false;
 	(void)z_gdb_main_loop(&debug_ctx);
 
@@ -495,12 +503,101 @@ bool z_hexagon_gdb_trap(struct event_context *ctx)
 		step_saved_ie = ctx->gsr & GSR_IE;
 		ctx->gsr &= ~GSR_IE;
 	}
+}
+
+bool z_hexagon_gdb_trap(struct event_context *ctx)
+{
+	uint32_t cause = FIELD_GET(GSR_CAUSE, ctx->gsr);
+	uint32_t pc = ctx->gelr;
+	uint32_t trap_pc = pc - sizeof(uint32_t);
+
+	if (cause == ABORT_CAUSE) {
+		gdb_enter(ctx, pc, GDB_SIGABRT);
+		return true;
+	}
+
+	if (cause != BREAK_CAUSE) {
+		return false;
+	}
+
+	if ((bp_find(breakpoints, ARRAY_SIZE(breakpoints), trap_pc) != NULL) ||
+	    (bp_find(step_bps, step_bp_count, trap_pc) != NULL)) {
+		pc = trap_pc;
+	}
+
+	gdb_enter(ctx, pc, GDB_EXCEPTION_BREAKPOINT);
 
 	return true;
 }
 
+static unsigned int fault_signal(unsigned int event_num, uint32_t cause)
+{
+	if (event_num == HEXAGON_EVENT_MACHINE_CHECK) {
+		return GDB_EXCEPTION_MEMORY_FAULT;
+	}
+
+	if (event_num == HEXAGON_EVENT_DEBUG) {
+		return GDB_EXCEPTION_BREAKPOINT;
+	}
+
+	switch (cause) {
+	case CAUSE_BUS_ERROR:
+	case CAUSE_PC_MISALIGNED:
+	case CAUSE_MISALIGNED_LD:
+	case CAUSE_MISALIGNED_ST:
+		return GDB_EXCEPTION_MEMORY_FAULT;
+	case CAUSE_FETCH_NO_X:
+	case CAUSE_FETCH_NO_UX:
+	case CAUSE_NO_READ:
+	case CAUSE_NO_WRITE:
+	case CAUSE_NO_UREAD:
+	case CAUSE_NO_UWRITE:
+	case CAUSE_STACK_LIMIT:
+		return GDB_EXCEPTION_INVALID_MEMORY;
+	default:
+		/* Invalid packet, privilege and unknown causes */
+		return GDB_EXCEPTION_INVALID_INSTRUCTION;
+	}
+}
+
+/* Resuming with a signal takes the fatal path */
+static bool fault_stop(struct event_context *ctx, unsigned int sig)
+{
+	gdb_enter(ctx, ctx->gelr, sig);
+
+	return resume_sig == 0U;
+}
+
+bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx)
+{
+	uint32_t cause = FIELD_GET(GSR_CAUSE, ctx->gsr);
+
+	if (!stub_ready) {
+		return false;
+	}
+
+	return fault_stop(ctx, fault_signal(event_num, cause));
+}
+
+void z_hexagon_gdb_abort(unsigned int reason)
+{
+	register uint32_t r0 __asm__("r0") = reason;
+
+	if (stub_ready) {
+		__asm__ volatile("trap0(#%1)" : : "r"(r0), "i"(ABORT_CAUSE) : "memory");
+	}
+}
+
+void arch_gdb_resume_signal(struct gdb_ctx *ctx, uint8_t sig)
+{
+	ARG_UNUSED(ctx);
+
+	resume_sig = sig;
+}
+
 void arch_gdb_init(void)
 {
+	stub_ready = true;
 	__asm__ volatile("trap0(#%0)" : : "i"(BREAK_CAUSE) : "memory");
 }
 
