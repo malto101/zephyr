@@ -21,6 +21,7 @@
 #endif
 
 #define GSR_CAUSE      GENMASK(7, 0)
+#define GSR_SS         BIT(29)
 #define GSR_IE         BIT(30)
 #define GSR_UM         BIT(31)
 
@@ -122,6 +123,8 @@ static struct hexagon_gdb_bp step_bps[MAX_STEP_TARGETS];
 static size_t step_bp_count;
 static bool step_pending;
 static uint32_t step_saved_ie;
+/* The step in progress uses GSR.SS */
+static bool step_hw;
 /* Stopped in user mode, with the SP in GOSP */
 static bool stop_user;
 /* arch_gdb_init() has run */
@@ -893,6 +896,36 @@ static void step_remove(void)
 	}
 }
 
+static bool step_arm(struct event_context *ctx, uint32_t pc)
+{
+	bool traps = packet_traps(pc);
+	bool stops;
+
+	if (IS_ENABLED(CONFIG_HEXAGON_GDBSTUB_HW_STEP) && !traps) {
+		ctx->gsr |= GSR_SS;
+		step_hw = true;
+		stops = true;
+	} else {
+		stops = step_insert(pc);
+	}
+
+	if (stops && !traps) {
+		step_saved_ie = ctx->gsr & GSR_IE;
+		ctx->gsr &= ~GSR_IE;
+	}
+
+	return step_hw || (step_bp_count > 0U);
+}
+
+static void step_disarm(struct event_context *ctx)
+{
+	step_remove();
+	ctx->gsr = (ctx->gsr & ~GSR_SS) | step_saved_ie;
+	step_saved_ie = 0U;
+	step_hw = false;
+	step_silent = false;
+}
+
 static void regs_from_ctx(const struct event_context *ctx, uint32_t pc)
 {
 	uint32_t *regs = debug_ctx.regs;
@@ -969,11 +1002,8 @@ static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 	in_stub = true;
 	watch_uninstall();
 	text_set_writable(true);
-	step_remove();
+	step_disarm(ctx);
 	bps_remove();
-	step_silent = false;
-	ctx->gsr |= step_saved_ie;
-	step_saved_ie = 0U;
 	regs_from_ctx(ctx, pc);
 
 	debug_ctx.exception = sig;
@@ -985,12 +1015,7 @@ static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 
 	watch_defer = (stop_wp != NULL) && (pc == stop_pc);
 	if (step_pending || bp_site(pc) || watch_defer) {
-		if (step_insert(pc) && !packet_traps(pc)) {
-			step_saved_ie = ctx->gsr & GSR_IE;
-			ctx->gsr &= ~GSR_IE;
-		}
-
-		step_silent = !step_pending && (step_bp_count > 0U);
+		step_silent = step_arm(ctx, pc) && !step_pending;
 	}
 
 	bps_insert(pc);
@@ -1004,10 +1029,7 @@ static void gdb_enter(struct event_context *ctx, uint32_t pc, unsigned int sig)
 /* Put back the stepped-over breakpoint and resume at pc */
 static void step_over_done(struct event_context *ctx, uint32_t pc)
 {
-	step_remove();
-	ctx->gsr |= step_saved_ie;
-	step_saved_ie = 0U;
-	step_silent = false;
+	step_disarm(ctx);
 	bps_insert(0U);
 	text_set_writable(false);
 	watch_install();
@@ -1019,14 +1041,13 @@ static void watch_step_over(struct event_context *ctx)
 	uint32_t pc = ctx->gelr;
 
 	watch_uninstall();
-	if (step_bp_count == 0U) {
+	if (step_hw) {
+		ctx->gsr |= GSR_SS;
+	} else if (step_bp_count == 0U) {
 		regs_from_ctx(ctx, pc);
-		if (step_insert(pc) && !packet_traps(pc)) {
-			step_saved_ie = ctx->gsr & GSR_IE;
-			ctx->gsr &= ~GSR_IE;
-		}
-
-		step_silent = step_bp_count > 0U;
+		step_silent = step_arm(ctx, pc);
+	} else {
+		/* The step breakpoints are still inserted */
 	}
 	text_set_writable(false);
 }
@@ -1122,6 +1143,12 @@ bool z_hexagon_gdb_fault(unsigned int event_num, struct event_context *ctx)
 	if (IS_ENABLED(CONFIG_HEXAGON_HVX) && (event_num == HEXAGON_EVENT_GENERAL_EXCEPTION) &&
 	    (cause == CAUSE_NO_COPROC)) {
 		return false;
+	}
+
+	/* GELR is the next packet */
+	if ((event_num == HEXAGON_EVENT_DEBUG) && step_hw && step_silent) {
+		step_over_done(ctx, ctx->gelr);
+		return true;
 	}
 
 	sig = fault_signal(event_num, cause);
