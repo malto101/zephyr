@@ -21,7 +21,7 @@
  * Guest mode enforces R/W/X and ignores U, user mode also needs U.
  * Console output runs at user tier during trap0 dispatch.
  * The rest of KERNEL_VM is left to hexagon_kernel_map(), which also maps
- * devices 1:1 outside it.
+ * devices 1:1 outside it with HEXAGON_MMU_DEVICE_MAP_DIRECT.
  *
  * Each memory domain gets a copy of this table with private L2 tables
  * for KERNEL_VM, where its partitions and the user stack of its running
@@ -611,6 +611,8 @@ static uint32_t hexagon_cache_attr_from_flags(uint32_t flags)
 	return cache_attr;
 }
 
+#ifdef CONFIG_HEXAGON_MMU_DEVICE_MAP_DIRECT
+
 /* Permission and cache bits of a PTE or block PDE */
 #define HEXAGON_PTE_ATTR_MASK (HEXAGON_PTE_PERM_MASK | (HVM_PTE_C_MASK << HVM_PTE_C_SHIFT))
 
@@ -737,10 +739,11 @@ static int hexagon_device_unmap(uintptr_t va, size_t size)
 	return 0;
 }
 
+#endif /* CONFIG_HEXAGON_MMU_DEVICE_MAP_DIRECT */
+
 /*
- * KERNEL_VM pages take any frame, the rest of the address space only 1:1
- * mappings. Alignment is checked by assertions only, as is a range
- * starting in KERNEL_VM and crossing its end.
+ * Any frame in KERNEL_VM, only 1:1 device mappings outside it with
+ * HEXAGON_MMU_DEVICE_MAP_DIRECT. Alignment and range are only asserted.
  */
 int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t flags)
 {
@@ -750,10 +753,12 @@ int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t flags)
 	__ASSERT(IS_ALIGNED(pa, CONFIG_MMU_PAGE_SIZE), "unaligned physical address %#lx", pa);
 
 	if (!hexagon_in_kernel_vm(va)) {
-		if ((va != pa) || !HEXAGON_OUTSIDE_KERNEL_VM(va, size)) {
-			return -EINVAL;
+#ifdef CONFIG_HEXAGON_MMU_DEVICE_MAP_DIRECT
+		if ((va == pa) && HEXAGON_OUTSIDE_KERNEL_VM(va, size)) {
+			return hexagon_device_map(va, size, perms, cache_attr);
 		}
-		return hexagon_device_map(va, size, perms, cache_attr);
+#endif
+		return -EINVAL;
 	}
 
 	hexagon_kernel_ptes_write(va, size, hexagon_pte_encode(pa, perms, cache_attr));
@@ -764,10 +769,12 @@ int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t flags)
 int hexagon_kernel_unmap(uintptr_t va, size_t size)
 {
 	if (!hexagon_in_kernel_vm(va)) {
-		if (!HEXAGON_OUTSIDE_KERNEL_VM(va, size)) {
-			return -EINVAL;
+#ifdef CONFIG_HEXAGON_MMU_DEVICE_MAP_DIRECT
+		if (HEXAGON_OUTSIDE_KERNEL_VM(va, size)) {
+			return hexagon_device_unmap(va, size);
 		}
-		return hexagon_device_unmap(va, size);
+#endif
+		return -EINVAL;
 	}
 
 	hexagon_kernel_ptes_write(va, size, 0U);
