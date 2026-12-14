@@ -728,9 +728,19 @@ static uint32_t hexagon_cache_attr_from_flags(uint32_t flags)
 /* Permission and cache bits of a PTE or block PDE */
 #define HEXAGON_PTE_ATTR_MASK (HEXAGON_PTE_PERM_MASK | (HVM_PTE_C_MASK << HVM_PTE_C_SHIFT))
 
+#define HEXAGON_DEVICE_PAGE_SIZE     BIT(CONFIG_HEXAGON_MMU_DEVICE_PAGE_SHIFT)
+/* L2 size code of device tables */
+#define HEXAGON_DEVICE_PDE_S                                                                       \
+	((CONFIG_HEXAGON_MMU_DEVICE_PAGE_SHIFT - HEXAGON_MMU_PAGE_SHIFT) / 2U)
+#define HEXAGON_DEVICE_L2_ENTRIES    HEXAGON_L2_ENTRIES(HEXAGON_DEVICE_PDE_S)
+#define HEXAGON_DEVICE_L2_TABLE_SIZE (HEXAGON_DEVICE_L2_ENTRIES * sizeof(uint32_t))
+
+BUILD_ASSERT(HEXAGON_L2_PAGE_SHIFT(HEXAGON_DEVICE_PDE_S) == CONFIG_HEXAGON_MMU_DEVICE_PAGE_SHIFT,
+	     "device page size has no L2 size code");
+
 #if CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES > 0
-static uint32_t hexagon_device_l2[CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES][HEXAGON_MMU_L2_ENTRIES]
-	__aligned(HEXAGON_MMU_L2_TABLE_SIZE);
+static uint32_t hexagon_device_l2[CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES][HEXAGON_DEVICE_L2_ENTRIES]
+	__aligned(HEXAGON_DEVICE_L2_TABLE_SIZE);
 #endif
 static uint32_t hexagon_device_l2_used;
 
@@ -749,11 +759,20 @@ static uint32_t *hexagon_device_l2_alloc(void)
 	return NULL;
 }
 
+/* Whether addr's device page is partly covered by [va, end) and mapped with other attrs */
+static bool hexagon_device_page_conflicts(const uint32_t *l2, uint32_t pde, uint64_t addr,
+					  uintptr_t va, uint64_t end, uint32_t attrs)
+{
+	uint64_t page = ROUND_DOWN(addr, HEXAGON_DEVICE_PAGE_SIZE);
+	uint32_t pte = l2[hexagon_pde_l2_index(pde, (uintptr_t)page)];
+
+	return ((page < va) || ((page + HEXAGON_DEVICE_PAGE_SIZE) > end)) && (pte != 0U) &&
+	       ((pte & HEXAGON_PTE_ATTR_MASK) != attrs);
+}
+
 /*
- * Checked before mapping anything, so that a failed call maps nothing: a
- * slot already mapped by a block must have the requested attributes, and
- * without HEXAGON_MMU_DEVICE_BLOCK_FALLBACK every free slot the range
- * only partly covers needs a free device L2 table.
+ * Checked first so a failed call maps nothing. Without
+ * HEXAGON_MMU_DEVICE_BLOCK_FALLBACK, partly covered free slots need L2 tables.
  */
 static int hexagon_device_map_check(uintptr_t va, uint64_t end, uint32_t attrs)
 {
@@ -762,13 +781,19 @@ static int hexagon_device_map_check(uintptr_t va, uint64_t end, uint32_t attrs)
 	for (uint64_t slot = ROUND_DOWN(va, HEXAGON_MMU_L1_SIZE); slot < end;
 	     slot += HEXAGON_MMU_L1_SIZE) {
 		uint32_t pde = hexagon_kernel_l1[hexagon_l1_index((uintptr_t)slot)];
+		const uint32_t *l2 = hexagon_pde_to_l2(pde);
+		uint64_t slot_end = MIN(slot + HEXAGON_MMU_L1_SIZE, end);
 
 		if (pde == HVM_PDE_S_INVALID) {
 			if ((slot < va) || ((slot + HEXAGON_MMU_L1_SIZE) > end)) {
 				needed++;
 			}
-		} else if ((hexagon_pde_to_l2(pde) == NULL) &&
-			   ((pde & HEXAGON_PTE_ATTR_MASK) != attrs)) {
+		} else if (l2 == NULL) {
+			if ((pde & HEXAGON_PTE_ATTR_MASK) != attrs) {
+				return -ENOTSUP;
+			}
+		} else if (hexagon_device_page_conflicts(l2, pde, MAX(slot, va), va, end, attrs) ||
+			   hexagon_device_page_conflicts(l2, pde, slot_end - 1U, va, end, attrs)) {
 			return -ENOTSUP;
 		}
 	}
@@ -782,10 +807,8 @@ static int hexagon_device_map_check(uintptr_t va, uint64_t end, uint32_t attrs)
 }
 
 /*
- * Map [va, va + size) 1:1 outside KERNEL_VM. A free 4MB slot the range
- * covers takes a block, any other free slot a device L2 table of 4KB
- * pages, or a block once none is left. Slots already mapped by a block,
- * at boot or by an earlier call, keep it.
+ * Map [va, va + size) 1:1 outside KERNEL_VM. Fully covered free slots get
+ * a 4MB block, others a device L2 table, or a block once none is left.
  */
 static int hexagon_device_map(uintptr_t va, size_t size, uint32_t perms, uint32_t cache_attr)
 {
@@ -815,10 +838,11 @@ static int hexagon_device_map(uintptr_t va, size_t size, uint32_t perms, uint32_
 				hexagon_stats.device_fallback_blocks++;
 			}
 			*pde = (l2 == NULL) ? HEXAGON_BLOCK_PDE((uint32_t)slot, perms, cache_attr)
-					    : hexagon_l2_to_pde(l2);
+					    : hexagon_l2_to_pde_sized(l2, HEXAGON_DEVICE_PDE_S);
 		}
-		for (; (l2 != NULL) && (page < slot_end); page += CONFIG_MMU_PAGE_SIZE) {
-			l2[hexagon_l2_index((uintptr_t)page)] =
+		for (page = ROUND_DOWN(page, HEXAGON_DEVICE_PAGE_SIZE);
+		     (l2 != NULL) && (page < slot_end); page += HEXAGON_DEVICE_PAGE_SIZE) {
+			l2[hexagon_pde_l2_index(*pde, (uintptr_t)page)] =
 				hexagon_pte_encode((uintptr_t)page, perms, cache_attr);
 		}
 	}
@@ -828,7 +852,7 @@ static int hexagon_device_map(uintptr_t va, size_t size, uint32_t perms, uint32_
 	return 0;
 }
 
-/* Clear the 4KB pages of [va, va + size) outside KERNEL_VM, blocks stay mapped */
+/* Clear device pages fully inside [va, va + size); blocks stay mapped */
 static int hexagon_device_unmap(uintptr_t va, size_t size)
 {
 	uint64_t end = (uint64_t)va + size;
@@ -843,12 +867,13 @@ static int hexagon_device_unmap(uintptr_t va, size_t size)
 		}
 	}
 
-	for (uint64_t page = va; page < end; page += CONFIG_MMU_PAGE_SIZE) {
-		uint32_t *l2 =
-			hexagon_pde_to_l2(hexagon_kernel_l1[hexagon_l1_index((uintptr_t)page)]);
+	for (uint64_t page = ROUND_UP(va, HEXAGON_DEVICE_PAGE_SIZE);
+	     (page + HEXAGON_DEVICE_PAGE_SIZE) <= end; page += HEXAGON_DEVICE_PAGE_SIZE) {
+		uint32_t pde = hexagon_kernel_l1[hexagon_l1_index((uintptr_t)page)];
+		uint32_t *l2 = hexagon_pde_to_l2(pde);
 
 		if (l2 != NULL) {
-			l2[hexagon_l2_index((uintptr_t)page)] = 0U;
+			l2[hexagon_pde_l2_index(pde, (uintptr_t)page)] = 0U;
 		}
 	}
 
@@ -904,8 +929,7 @@ int hexagon_kernel_phys_get(uintptr_t va, uintptr_t *pa)
 {
 	uint32_t pde = hexagon_kernel_l1[hexagon_l1_index(va)];
 	uint32_t pte = hexagon_table_pte_get(hexagon_kernel_l1, va);
-	uintptr_t offset_mask = (hexagon_pde_to_l2(pde) != NULL) ? (CONFIG_MMU_PAGE_SIZE - 1U)
-								 : (HEXAGON_MMU_L1_SIZE - 1U);
+	uintptr_t offset_mask = hexagon_pde_page_size(pde) - 1U;
 
 	if (pte == 0U) {
 		return -EFAULT;
