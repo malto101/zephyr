@@ -63,8 +63,8 @@ config HEXAGON_MMU
 	help
 	  Enable memory management unit support for the Hexagon architecture.
 	  The kernel and each memory domain get an HVM page table with 4KB
-	  pages over KERNEL_VM, which must hold the kernel image. Mappings
-	  require virt == phys, so KERNEL_DIRECT_MAP is mandatory.
+	  pages over KERNEL_VM, which must hold the kernel image and every
+	  runtime mapping.
 
 config HEXAGON_H2_KERNEL_BASE
 	hex "H2 hypervisor kernel image base address"

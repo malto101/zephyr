@@ -14,12 +14,13 @@
  *                     U   R   W   X   Granule
  *   Text              1   1   0   1   4KB
  *   Rodata            1   1   0   0   4KB
- *   RAM               0   1   1   0   4KB, up to the next 4MB boundary
+ *   Image RAM         0   1   1   0   4KB
  *   Console device    1   1   1   0   4MB
  *   HVM kernel image  0   1   1   1   4MB
  *
  * Guest mode enforces R/W/X and ignores U, user mode also needs U.
  * Console output runs at user tier during trap0 dispatch.
+ * The rest of KERNEL_VM is left to arch_mem_map().
  */
 
 #include <zephyr/kernel.h>
@@ -42,12 +43,6 @@ BUILD_ASSERT(IS_ALIGNED(CONFIG_HEXAGON_H2_KERNEL_BASE, HEXAGON_MMU_L1_SIZE) &&
 BUILD_ASSERT(HEXAGON_HVM_END <= CONFIG_KERNEL_VM_BASE ||
 	     CONFIG_HEXAGON_H2_KERNEL_BASE >= CONFIG_KERNEL_VM_BASE + CONFIG_KERNEL_VM_SIZE,
 	     "HVM kernel window overlaps KERNEL_VM");
-
-#if defined(CONFIG_LLEXT) && !defined(CONFIG_LLEXT_CUSTOM_HEAP_PLACEMENT)
-#define HEXAGON_MMU_LLEXT_HEAP
-extern char __llext_heap_region_start[];
-extern char __llext_heap_region_end[];
-#endif
 
 uint32_t hexagon_kernel_l1[HEXAGON_MMU_PT_ENTRIES] __aligned(HEXAGON_MMU_PT_SIZE);
 
@@ -84,8 +79,7 @@ static int hexagon_kernel_map_init(void)
 	uintptr_t text_end = (uintptr_t)__text_region_end;
 	uintptr_t rodata_end = (uintptr_t)__rodata_region_end;
 	uintptr_t ram_start = ROUND_UP(MAX(text_end, rodata_end), CONFIG_MMU_PAGE_SIZE);
-	uintptr_t ram_end = MIN(ROUND_UP((uintptr_t)_image_ram_end, HEXAGON_MMU_L1_SIZE),
-				HEXAGON_KERNEL_VM_END);
+	uintptr_t ram_end = (uintptr_t)_image_ram_end;
 
 	if (!hexagon_in_kernel_vm((uintptr_t)__text_region_start) ||
 	    (uintptr_t)_image_ram_end > HEXAGON_KERNEL_VM_END) {
@@ -128,50 +122,71 @@ static int hexagon_kernel_map_init(void)
 
 SYS_INIT(hexagon_kernel_map_init, EARLY, 0);
 
-static bool hexagon_in_llext_heap(uintptr_t addr, size_t size)
+/* Write PTEs over KERNEL_VM, the PPN advancing per page unless first_pte is 0 */
+static int hexagon_kernel_ptes_write(uintptr_t va, size_t size, uint32_t first_pte)
 {
-#ifdef HEXAGON_MMU_LLEXT_HEAP
-	return (addr >= (uintptr_t)__llext_heap_region_start) &&
-	       (size <= (uintptr_t)__llext_heap_region_end - addr);
-#else
-	ARG_UNUSED(addr);
-	ARG_UNUSED(size);
+	bool changed = false;
 
-	return false;
-#endif
-}
-
-int hexagon_mmu_set_perms(uintptr_t addr, size_t size, uint32_t flags)
-{
-	uint32_t perms = __HVM_PTE_R;
-
-	if (!hexagon_in_llext_heap(addr, size)) {
-		return ((flags & K_MEM_PERM_EXEC) != 0U) ? -ENOTSUP : 0;
+	if (!IS_ALIGNED(va, CONFIG_MMU_PAGE_SIZE) || !IS_ALIGNED(size, CONFIG_MMU_PAGE_SIZE) ||
+	    (size > (HEXAGON_KERNEL_VM_END - va))) {
+		return -EINVAL;
 	}
 
-	__ASSERT(IS_ALIGNED(addr, CONFIG_MMU_PAGE_SIZE) && IS_ALIGNED(size, CONFIG_MMU_PAGE_SIZE),
-		 "unaligned range %#lx+%#zx", addr, size);
+	for (size_t off = 0U; off < size; off += CONFIG_MMU_PAGE_SIZE) {
+		uint32_t *pte = hexagon_kernel_l2_entry(va + off);
 
-	if ((flags & K_MEM_PERM_RW) != 0U) {
-		perms |= __HVM_PTE_W;
-	}
-	if ((flags & K_MEM_PERM_EXEC) != 0U) {
-		perms |= __HVM_PTE_X;
-	}
-
-	for (uintptr_t va = addr; va < addr + size; va += CONFIG_MMU_PAGE_SIZE) {
-		uint32_t *pte = hexagon_kernel_l2_entry(va);
-
-		*pte = (*pte & ~HEXAGON_PTE_PERM_MASK) | perms;
+		changed = changed || (*pte != 0U);
+		*pte = (first_pte == 0U) ? 0U : (first_pte + (uint32_t)off);
 	}
 
 #ifdef CONFIG_USERSPACE
-	hexagon_domains_sync(addr, size);
+	ARG_UNUSED(changed);
+	hexagon_domains_sync(va, size);
 #else
-	/* vmclrmap has no memory clobber */
-	barrier_dmem_fence_full();
-	(void)hexagon_vm_clrmap((void *)addr, size);
+	if (changed) {
+		/* vmclrmap has no memory clobber */
+		barrier_dmem_fence_full();
+		(void)hexagon_vm_clrmap((void *)va, size);
+	}
 #endif
 
 	return 0;
+}
+
+/* Outside KERNEL_VM only the boot blocks exist, mapped 1:1 */
+static bool hexagon_kernel_blocks_cover(uintptr_t va, size_t size)
+{
+	uintptr_t base = ROUND_DOWN(va, HEXAGON_MMU_L1_SIZE);
+	uintptr_t last;
+
+	if ((size == 0U) || ((size - 1U) > (UINTPTR_MAX - va))) {
+		return false;
+	}
+
+	last = ROUND_DOWN(va + (size - 1U), HEXAGON_MMU_L1_SIZE);
+	for (; base != last; base += HEXAGON_MMU_L1_SIZE) {
+		if (hexagon_kernel_pte_get(base) == 0U) {
+			return false;
+		}
+	}
+
+	return hexagon_kernel_pte_get(last) != 0U;
+}
+
+int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t perms, uint32_t cache_attr)
+{
+	if (!hexagon_in_kernel_vm(va)) {
+		return ((va == pa) && hexagon_kernel_blocks_cover(va, size)) ? 0 : -EINVAL;
+	}
+
+	return hexagon_kernel_ptes_write(va, size, hexagon_pte_encode(pa, perms, cache_attr));
+}
+
+int hexagon_kernel_unmap(uintptr_t va, size_t size)
+{
+	if (!hexagon_in_kernel_vm(va)) {
+		return hexagon_kernel_blocks_cover(va, size) ? 0 : -EINVAL;
+	}
+
+	return hexagon_kernel_ptes_write(va, size, 0U);
 }

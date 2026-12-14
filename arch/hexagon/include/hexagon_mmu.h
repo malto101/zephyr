@@ -85,14 +85,37 @@ static inline uint32_t hexagon_kernel_pte_get(uintptr_t va)
 }
 
 /**
- * @brief Set the K_MEM_PERM_* permissions of page-aligned memory.
+ * @brief Map page-aligned memory in the kernel page table.
  *
- * Only llext heap pages can change, other RAM stays RW.
+ * Outside KERNEL_VM, only a 1:1 range within a boot block is accepted,
+ * and left as mapped at boot.
  *
- * @retval 0 Permissions set, or left unchanged outside the llext heaps.
- * @retval -ENOTSUP K_MEM_PERM_EXEC requested outside the llext heaps.
+ * @param va Virtual address.
+ * @param pa Physical address.
+ * @param size Size in bytes.
+ * @param perms __HVM_PTE_* permission bits, __HVM_PTE_R at least.
+ * @param cache_attr __HEXAGON_C_* cache attribute.
+ *
+ * @retval 0 Mapped.
+ * @retval -EINVAL Range unaligned, or outside both KERNEL_VM and the boot
+ *                 blocks, or not 1:1 outside KERNEL_VM.
  */
-int hexagon_mmu_set_perms(uintptr_t addr, size_t size, uint32_t flags);
+int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t perms,
+		       uint32_t cache_attr);
+
+/**
+ * @brief Unmap page-aligned memory from the kernel page table.
+ *
+ * Outside KERNEL_VM, a range within a boot block is left mapped.
+ *
+ * @param va Virtual address.
+ * @param size Size in bytes.
+ *
+ * @retval 0 Unmapped, or left as a boot block.
+ * @retval -EINVAL Range unaligned, or outside both KERNEL_VM and the boot
+ *                 blocks.
+ */
+int hexagon_kernel_unmap(uintptr_t va, size_t size);
 
 #ifdef CONFIG_USERSPACE
 /* Propagate changed kernel PTEs in KERNEL_VM to every table and flush them */
