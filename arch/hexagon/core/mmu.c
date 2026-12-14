@@ -6,428 +6,561 @@
 
 /**
  * @file
- * @brief Hexagon translation backend: HVM linear maps
+ * @brief Hexagon translation backend: HVM page tables
  *
- * Replaces the boot Table map, which is RWX everywhere, with a
- * VM_TRANS_TYPE_LINEAR map that enforces W^X on the kernel image, and
- * gives each user thread a linear map of its stack and memory domain.
+ * Replaces the boot table, which is RWX over the image, with a
+ * VM_TRANS_TYPE_TABLE map that enforces W^X on the kernel image:
+ *
+ *                     U   R   W   X   Granule
+ *   Text              1   1   0   1   4KB
+ *   Rodata            1   1   0   0   4KB
+ *   Image RAM         0   1   1   0   4KB, up to the next 4MB boundary
+ *   Console device    1   1   1   0   4MB
+ *   HVM kernel image  0   1   1   1   4MB
+ *
+ * Guest mode enforces R/W/X and ignores U, user mode also needs U.
+ * Console output runs at user tier during trap0 dispatch.
+ *
+ * Each memory domain gets a copy of this table with private L2 tables
+ * for KERNEL_VM, where its partitions and the user stack of its running
+ * member thread are written over the kernel's PTEs.
  */
 
 #include <zephyr/kernel.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/init.h>
 #include <zephyr/linker/linker-defs.h>
-#include <zephyr/logging/log.h>
+#include <kernel_internal.h>
 #include <hexagon_vm.h>
 #include <hexagon_mmu.h>
+#include <hexagon_page_table.h>
 
-LOG_MODULE_DECLARE(os, CONFIG_KERNEL_LOG_LEVEL);
+#define HEXAGON_HVM_BASE ((uintptr_t)CONFIG_HEXAGON_H2_KERNEL_BASE)
+#define HEXAGON_HVM_SIZE ((size_t)CONFIG_HEXAGON_H2_KERNEL_SIZE)
 
-struct hexagon_size_class {
-	uint32_t size_class; /* one of __HVM_LINEAR_SIZE_* */
-	uint32_t bytes;
-};
+/* [base, base + size) and [CONFIG_KERNEL_VM_BASE, ...) do not overlap */
+#define HEXAGON_OUTSIDE_KERNEL_VM(base, size)                                                      \
+	(((uint64_t)(base) + (size) <= CONFIG_KERNEL_VM_BASE) ||                                   \
+	 ((uint64_t)(base) >= (uint64_t)CONFIG_KERNEL_VM_BASE + CONFIG_KERNEL_VM_SIZE))
 
-static const struct hexagon_size_class hexagon_size_classes[] = {
-	{ __HVM_LINEAR_SIZE_16MB, 0x1000000U },
-	{ __HVM_LINEAR_SIZE_4MB, 0x400000U },
-	{ __HVM_LINEAR_SIZE_1MB, 0x100000U },
-	{ __HVM_LINEAR_SIZE_256KB, 0x40000U },
-	{ __HVM_LINEAR_SIZE_64KB, 0x10000U },
-	{ __HVM_LINEAR_SIZE_16KB, 0x4000U },
-	{ __HVM_LINEAR_SIZE_4KB, 0x1000U },
-};
-
-/*
- * hexagon_size_classes[] bottoms out at 4KB: HVM's VM_TRANS_TYPE_LINEAR
- * format has no finer granularity. Keep that hardware requirement in
- * sync with the MMU page size used to align regions.
- */
-BUILD_ASSERT(CONFIG_MMU_PAGE_SIZE == 0x1000U,
-	     "Hexagon linear entries require a 4KB CONFIG_MMU_PAGE_SIZE");
-
-/*
- * Zephyr's own ARCH_STACK_PTR_ALIGN on Hexagon is only 8 bytes, so a
- * thread's stack_info.start is routinely not page-aligned -- round
- * outward to the enclosing page here rather than in
- * hexagon_decompose_region() itself, so that helper's "exact multiple
- * of a size class" invariant stays simple.
- */
-static void hexagon_align_region_to_page(uintptr_t *addr, size_t *size)
-{
-	uintptr_t start = ROUND_DOWN(*addr, CONFIG_MMU_PAGE_SIZE);
-	uintptr_t end = ROUND_UP(*addr + *size, CONFIG_MMU_PAGE_SIZE);
-
-	*addr = start;
-	*size = end - start;
-}
-
-/*
- * Greedily decompose [addr, addr+size) into the fewest
- * largest-aligned-size-class-first VM_TRANS_TYPE_LINEAR entries that
- * fit within max_entries, written starting at entries[0]. Returns the
- * number of entries used.
- *
- * Never asserts or panics: a region too irregularly shaped or too
- * large for its budget just loses hardware coverage for the uncovered
- * tail (logged) instead of crashing the kernel. A
- * well-aligned region -- the common case -- needs exactly one entry.
- * Callers must page-align addr/size first (see
- * hexagon_align_region_to_page()): the smallest size class is 4KB, so
- * an unaligned addr can never match any class.
- */
-static uint32_t hexagon_decompose_region(struct hexagon_linear_entry *entries,
-					 uint32_t max_entries, uintptr_t addr, size_t size,
-					 uint32_t xwru, uint32_t cache_attr)
-{
-	uint32_t n = 0;
-
-	while (size > 0) {
-		if (n >= max_entries) {
-			LOG_ERR("linear map: region %#lx/%#zx exhausted its %u-entry budget",
-				(unsigned long)addr, size, max_entries);
-			break;
-		}
-
-		bool placed = false;
-
-		for (size_t i = 0; i < ARRAY_SIZE(hexagon_size_classes); i++) {
-			uint32_t chunk = hexagon_size_classes[i].bytes;
-
-			if (chunk > size || (addr % chunk) != 0) {
-				continue;
-			}
-
-			hexagon_linear_entry_set(&entries[n], addr, addr,
-						 hexagon_size_classes[i].size_class, xwru,
-						 cache_attr, 0);
-			n++;
-			addr += chunk;
-			size -= chunk;
-			placed = true;
-			break;
-		}
-
-		if (!placed) {
-			LOG_ERR("linear map: region %#lx/%#zx not coverable by any size class",
-				(unsigned long)addr, size);
-			break;
-		}
-	}
-
-	return n;
-}
-
-/* Matches _setup_page_table's own RAM granule (hvm_event_vectors.S). */
-#define HEXAGON_RAM_CHUNK_SIZE 0x400000U
-
-/*
- * Image RAM is mapped one 4KB page per entry, see hexagon_fixed_tail_init().
- * This caps image RAM at 4MB, and a user thread's TLB miss on RAM
- * outside its domain walks linearly through these pages. A page-table
- * (VM_TRANS_TYPE_TABLE) map per domain would lift both limits.
- */
-#define HEXAGON_FIXED_TAIL_MAX_RAM_PAGES 1024
-
-/*
- * The gap from image end to the next 4MB boundary needs at most 15
- * entries under greedy decomposition for every 4KB-aligned offset in
- * the chunk. One entry remains as slack.
- */
-#define HEXAGON_FIXED_TAIL_POST_IMAGE_ENTRIES 16
-
-/*
- * Text and rodata must be fully covered: an uncovered page faults in
- * kernel mode too. Greedy decomposition uses at most 3 entries per size
- * class on each side of the largest aligned chunk, so 2 * 3 * 6 classes
- * (4KB..4MB) plus one 16MB chunk covers any region below 32MB.
- */
-#define HEXAGON_FIXED_TAIL_TEXT_ENTRIES   37
-#define HEXAGON_FIXED_TAIL_RODATA_ENTRIES 37
-
-/* The region-size bound the entry budget above is derived from. */
-#define HEXAGON_FIXED_TAIL_MAX_REGION_BYTES 0x2000000U
-
-/* The console occupies one 4MB device entry, as in the boot table. */
+BUILD_ASSERT(BIT(HEXAGON_MMU_PAGE_SHIFT) == CONFIG_MMU_PAGE_SIZE, "HVM page tables use 4KB pages");
+BUILD_ASSERT(IS_ALIGNED(CONFIG_KERNEL_VM_BASE, HEXAGON_MMU_L1_SIZE) &&
+	     IS_ALIGNED(CONFIG_KERNEL_VM_SIZE, HEXAGON_MMU_L1_SIZE),
+	     "KERNEL_VM must be 4MB-aligned");
+BUILD_ASSERT((uint64_t)CONFIG_KERNEL_VM_BASE + CONFIG_KERNEL_VM_SIZE <= BIT64(32),
+	     "KERNEL_VM must end within the 32-bit address space");
+BUILD_ASSERT(IS_ALIGNED(CONFIG_HEXAGON_H2_KERNEL_BASE, HEXAGON_MMU_L1_SIZE) &&
+	     IS_ALIGNED(CONFIG_HEXAGON_H2_KERNEL_SIZE, HEXAGON_MMU_L1_SIZE),
+	     "HVM kernel window must be 4MB-aligned");
+BUILD_ASSERT((uint64_t)CONFIG_HEXAGON_H2_KERNEL_BASE + CONFIG_HEXAGON_H2_KERNEL_SIZE <= BIT64(32),
+	     "HVM kernel window must end within the 32-bit address space");
+BUILD_ASSERT(HEXAGON_OUTSIDE_KERNEL_VM(CONFIG_HEXAGON_H2_KERNEL_BASE,
+				       CONFIG_HEXAGON_H2_KERNEL_SIZE),
+	     "HVM kernel window overlaps KERNEL_VM");
+#if DT_NODE_EXISTS(DT_NODELABEL(hvm_kernel))
+/* The boot table maps the devicetree node, this table the Kconfig window */
+BUILD_ASSERT((CONFIG_HEXAGON_H2_KERNEL_BASE == DT_REG_ADDR(DT_NODELABEL(hvm_kernel))) &&
+	     (CONFIG_HEXAGON_H2_KERNEL_SIZE == DT_REG_SIZE(DT_NODELABEL(hvm_kernel))),
+	     "HEXAGON_H2_KERNEL_BASE/SIZE differ from the hvm_kernel devicetree node");
+#endif
 #if DT_HAS_CHOSEN(zephyr_console)
-#define HEXAGON_FIXED_TAIL_CONSOLE_ENTRIES 1
-#else
-#define HEXAGON_FIXED_TAIL_CONSOLE_ENTRIES 0
+BUILD_ASSERT(HEXAGON_OUTSIDE_KERNEL_VM(HEXAGON_CONSOLE_BLOCK_BASE, HEXAGON_MMU_L1_SIZE),
+	     "console 4MB block overlaps KERNEL_VM");
 #endif
 
-/*
- * The configured H2 window is at most 16MB in 4MB multiples: at most
- * 16MB / 4MB = four entries.
- */
-#define HEXAGON_FIXED_TAIL_H2_ENTRIES 4
-
-BUILD_ASSERT((CONFIG_HEXAGON_H2_KERNEL_BASE % 0x400000U) == 0U,
-	     "CONFIG_HEXAGON_H2_KERNEL_BASE must be 4MB-aligned");
-BUILD_ASSERT((CONFIG_HEXAGON_H2_KERNEL_SIZE % 0x400000U) == 0U &&
-	     CONFIG_HEXAGON_H2_KERNEL_SIZE > 0U &&
-	     CONFIG_HEXAGON_H2_KERNEL_SIZE <= 0x1000000U,
-	     "CONFIG_HEXAGON_H2_KERNEL_SIZE must be a multiple of 4MB, at most 16MB");
-
-/*
- * Text/rodata carve-out entries + image RAM pages + post-image RAM
- * entries + console device + H2-kernel entries + one all-zero terminator.
- */
-#define HEXAGON_FIXED_TAIL_ENTRIES                                                               \
-	(HEXAGON_FIXED_TAIL_TEXT_ENTRIES + HEXAGON_FIXED_TAIL_RODATA_ENTRIES +                    \
-	 HEXAGON_FIXED_TAIL_MAX_RAM_PAGES + HEXAGON_FIXED_TAIL_POST_IMAGE_ENTRIES +              \
-	 HEXAGON_FIXED_TAIL_CONSOLE_ENTRIES + HEXAGON_FIXED_TAIL_H2_ENTRIES + 1)
-
-/*
- * Shared tail chained onto hexagon_kernel_list and every memory domain's
- * list (see hexagon_mem_domain_rebuild()). Entries retain the boot table
- * map's addresses and cache attributes.
- *
- * In list order, the tail grants:
- *
- *                     U   R   W   X
- *   Text              1   1   0   1
- *   Rodata            1   1   0   0
- *   Image RAM         0   1   1   0
- *   Remaining RAM     0   1   1   0
- *   Console device    1   1   1   0  (if configured)
- *   H2 kernel image   0   1   1   1
- *
- * U-clear entries still let guest-mode accesses (GSR.UM=0) reach kernel
- * data, ISR stubs, and each thread's priv_stack. Guest mode enforces R/W/X
- * but ignores U. User mode (GSR.UM=1) is gated by U, so RAM access comes
- * from the thread's stack and domain entries ahead of this tail.
- *
- * Text and rodata precede RAM because the walk is first-match-wins:
- * memory domains isolate data partitions while shared code remains
- * readable and executable by every thread. Text uses
- * __text_region_start/end rather than __rom_region_start/end. The latter
- * also spans the reset vector and rodata. Separate R|X and R-only entries
- * keep rodata non-executable. The console keeps U=1 because console output
- * runs at user tier during trap0 dispatch.
- */
-static struct hexagon_linear_entry hexagon_fixed_tail[HEXAGON_FIXED_TAIL_ENTRIES];
-
-/*
- * Map installed while no user thread's is: image RAM in the largest
- * aligned entries, then a chain to hexagon_fixed_tail for everything
- * else. Nothing earlier in this list can overlap RAM, so the livelock
- * that forces the tail's 4KB pages (see hexagon_fixed_tail_init())
- * cannot happen here, and a kernel thread's RAM miss walks ~20 entries,
- * not ~1100. Reuses the text/rodata budgets' 37 entries, but has no
- * corresponding region-size guard: if decomposition exhausts the budget
- * or cannot cover the remainder, it logs an error and leaves that tail
- * unmapped rather than panicking.
- */
-#define HEXAGON_KERNEL_MAP_RAM_ENTRIES 37
-
-/*
- * The llext heaps are left out of hexagon_kernel_list, so only the tail's
- * 4KB pages map them and hexagon_mmu_set_perms() can change their
- * permissions. RAM on either side takes one budget each. The SoC linker
- * script defines the heap region symbols.
- */
-#if defined(CONFIG_LLEXT) && !defined(CONFIG_LLEXT_CUSTOM_HEAP_PLACEMENT)
-#define HEXAGON_MMU_LLEXT_HEAP
-#define HEXAGON_KERNEL_MAP_RAM_RANGES 2
 extern char __llext_heap_region_start[];
 extern char __llext_heap_region_end[];
-#else
-#define HEXAGON_KERNEL_MAP_RAM_RANGES 1
-#endif
 
-static struct hexagon_linear_entry
-	hexagon_kernel_list[HEXAGON_KERNEL_MAP_RAM_RANGES * HEXAGON_KERNEL_MAP_RAM_ENTRIES + 1];
+/* Installed while no memory domain's table is */
+static uint32_t hexagon_kernel_l1[HEXAGON_MMU_L1_ENTRIES] __aligned(HEXAGON_MMU_L1_TABLE_SIZE);
 
-/* 4KB tail entries mapping image RAM from start, see hexagon_fixed_tail_init() */
-static struct {
-	struct hexagon_linear_entry *pages;
-	uintptr_t start;
-} hexagon_tail_ram;
+static hexagon_kernel_vm_l2_t hexagon_kernel_vm_l2 __aligned(HEXAGON_MMU_L2_TABLE_SIZE);
 
-/* Whether the llext heaps contain [addr, addr + size) */
-static bool hexagon_in_llext_heap(uintptr_t addr, size_t size)
+/* Map [start, end) 1:1, keeping pages already mapped by an earlier region */
+static void hexagon_kernel_map_pages(uintptr_t start, uintptr_t end, uint32_t perms)
 {
-#ifdef HEXAGON_MMU_LLEXT_HEAP
-	return addr >= (uintptr_t)__llext_heap_region_start &&
-	       addr + size <= (uintptr_t)__llext_heap_region_end;
-#else
-	ARG_UNUSED(addr);
-	ARG_UNUSED(size);
+	for (uintptr_t va = ROUND_DOWN(start, CONFIG_MMU_PAGE_SIZE); va < end;
+	     va += CONFIG_MMU_PAGE_SIZE) {
+		uint32_t *pte = hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, va);
 
-	return false;
-#endif
+		if (*pte == 0U) {
+			*pte = hexagon_pte_encode(va, perms, __HEXAGON_C_WB_L2);
+		}
+	}
 }
 
-static int hexagon_fixed_tail_init(void)
+/* EARLY: memory domains copy this table from PRE_KERNEL_1 on */
+static int hexagon_kernel_map_init(void)
 {
-	uint32_t idx = 0;
-	uintptr_t region_addr;
-	size_t region_size;
-	uintptr_t text_start = (uintptr_t)__text_region_start;
-	uintptr_t text_end = (uintptr_t)__text_region_end;
-	uintptr_t rodata_start = (uintptr_t)__rodata_region_start;
-	uintptr_t rodata_end = (uintptr_t)__rodata_region_end;
-	uintptr_t ram_start = ROUND_UP(MAX(text_end, rodata_end), CONFIG_MMU_PAGE_SIZE);
-	uintptr_t ram_end = ROUND_UP((uintptr_t)_image_ram_end, CONFIG_MMU_PAGE_SIZE);
-
-	if ((ram_end - ram_start) / CONFIG_MMU_PAGE_SIZE > HEXAGON_FIXED_TAIL_MAX_RAM_PAGES) {
-		k_panic();
+	for (uint32_t i = 0U; i < HEXAGON_MMU_L1_ENTRIES; i++) {
+		hexagon_kernel_l1[i] = HVM_PDE_S_INVALID;
 	}
+	hexagon_kernel_vm_link(hexagon_kernel_l1, hexagon_kernel_vm_l2);
 
-	if (text_end > text_start) {
-		region_addr = text_start;
-		region_size = text_end - text_start;
-		hexagon_align_region_to_page(&region_addr, &region_size);
-		if (region_size > HEXAGON_FIXED_TAIL_MAX_REGION_BYTES) {
-			k_panic();
-		}
-		idx += hexagon_decompose_region(
-			&hexagon_fixed_tail[idx], HEXAGON_FIXED_TAIL_TEXT_ENTRIES, region_addr,
-			region_size, __HVM_LINEAR_R | __HVM_LINEAR_X | __HVM_LINEAR_U,
-			__HEXAGON_C_WB_L2);
-	}
-
-	/*
-	 * Rodata usually starts mid-page right after text, and that page is
-	 * already mapped (readable) by the last text entry. Rounding rodata
-	 * down onto it again would let a larger rodata entry overlap that
-	 * page, which livelocks on TLB miss (see the RAM pages below).
-	 */
-	if (rodata_start >= text_start) {
-		rodata_start = MAX(rodata_start, ROUND_UP(text_end, CONFIG_MMU_PAGE_SIZE));
-	}
-
-	if (rodata_end > rodata_start) {
-		region_addr = rodata_start;
-		region_size = rodata_end - rodata_start;
-		hexagon_align_region_to_page(&region_addr, &region_size);
-		if (region_size > HEXAGON_FIXED_TAIL_MAX_REGION_BYTES) {
-			k_panic();
-		}
-		idx += hexagon_decompose_region(
-			&hexagon_fixed_tail[idx], HEXAGON_FIXED_TAIL_RODATA_ENTRIES, region_addr,
-			region_size, __HVM_LINEAR_R | __HVM_LINEAR_U, __HEXAGON_C_WB_L2);
-	}
-
-	/*
-	 * H2 loads a matched entry at its full size. ctlbw refuses an
-	 * overlapping entry for the same ASID without evicting the old one,
-	 * so a large RAM entry partially covering an earlier mapping livelocks
-	 * when both are touched:
-	 *
-	 *   earlier mapping:  [----------------------]
-	 *   large RAM entry:         [----------------------]  overlap
-	 *
-	 * With 4KB RAM pages, each page is either contained by the earlier
-	 * mapping (which wins the walk) or disjoint from it:
-	 *
-	 *   earlier mapping:  [----------------------]
-	 *   4KB RAM pages:    [4K][4K][4K][4K][4K][4K]
-	 */
-	hexagon_tail_ram.pages = &hexagon_fixed_tail[idx];
-	hexagon_tail_ram.start = ram_start;
-	for (uintptr_t pa = ram_start; pa < ram_end; pa += CONFIG_MMU_PAGE_SIZE) {
-		hexagon_linear_entry_set(&hexagon_fixed_tail[idx], pa, pa, __HVM_LINEAR_SIZE_4KB,
-					 __HVM_LINEAR_R | __HVM_LINEAR_W, __HEXAGON_C_WB_L2, 0);
-		idx++;
-	}
-
-	/* Rest of the boot table's last RAM chunk: no per-thread entries here. */
-	idx += hexagon_decompose_region(&hexagon_fixed_tail[idx],
-					HEXAGON_FIXED_TAIL_POST_IMAGE_ENTRIES, ram_end,
-					ROUND_UP(ram_end, HEXAGON_RAM_CHUNK_SIZE) - ram_end,
-					__HVM_LINEAR_R | __HVM_LINEAR_W, __HEXAGON_C_WB_L2);
+	hexagon_kernel_map_pages((uintptr_t)__rom_region_start, (uintptr_t)__text_region_end,
+				 __HVM_PTE_R | __HVM_PTE_X | __HVM_PTE_U);
+	hexagon_kernel_map_pages((uintptr_t)__rodata_region_start, (uintptr_t)__rodata_region_end,
+				 __HVM_PTE_R | __HVM_PTE_U);
+	hexagon_kernel_map_pages((uintptr_t)_image_ram_start,
+				 MIN(ROUND_UP((uintptr_t)_image_ram_end, HEXAGON_MMU_L1_SIZE),
+				     HEXAGON_KERNEL_VM_END),
+				 __HVM_PTE_R | __HVM_PTE_W);
 
 #if DT_HAS_CHOSEN(zephyr_console)
-	uintptr_t console_base = HVM_CONSOLE_MAP_BASE;
-
-	hexagon_linear_entry_set(&hexagon_fixed_tail[idx], console_base, console_base,
-				 __HVM_LINEAR_SIZE_4MB,
-				 __HVM_LINEAR_R | __HVM_LINEAR_W | __HVM_LINEAR_U, __HEXAGON_C_DEV,
-				 __HVM_LINEAR_SHARED);
-	idx++;
+	hexagon_kernel_l1[hexagon_l1_index(HEXAGON_CONSOLE_BLOCK_BASE)] = HEXAGON_BLOCK_PDE(
+		HEXAGON_CONSOLE_BLOCK_BASE, HEXAGON_CONSOLE_BLOCK_PERMS, __HEXAGON_C_DEV);
 #endif
 
-	idx += hexagon_decompose_region(&hexagon_fixed_tail[idx], HEXAGON_FIXED_TAIL_H2_ENTRIES,
-					CONFIG_HEXAGON_H2_KERNEL_BASE,
-					CONFIG_HEXAGON_H2_KERNEL_SIZE,
-					__HVM_LINEAR_R | __HVM_LINEAR_W | __HVM_LINEAR_X,
-					__HEXAGON_C_WB_L2);
+	for (uint32_t i = 0U; i < (HEXAGON_HVM_SIZE >> HEXAGON_MMU_L1_SHIFT); i++) {
+		uintptr_t base = HEXAGON_HVM_BASE + (i * HEXAGON_MMU_L1_SIZE);
 
-	/* hexagon_fixed_tail[idx] stays all-zero: list terminator. */
-
-	uintptr_t map_end = ROUND_UP(ram_end, HEXAGON_RAM_CHUNK_SIZE);
-	const struct {
-		uintptr_t start;
-		uintptr_t end;
-	} ranges[HEXAGON_KERNEL_MAP_RAM_RANGES] = {
-#ifdef HEXAGON_MMU_LLEXT_HEAP
-		{ ram_start, (uintptr_t)__llext_heap_region_start },
-		{ (uintptr_t)__llext_heap_region_end, map_end },
-#else
-		{ ram_start, map_end },
-#endif
-	};
-
-#ifdef HEXAGON_MMU_LLEXT_HEAP
-	__ASSERT(IS_ALIGNED(ranges[0].end, CONFIG_MMU_PAGE_SIZE) &&
-		 IS_ALIGNED(ranges[1].start, CONFIG_MMU_PAGE_SIZE) &&
-		 ranges[0].end >= ram_start && ranges[1].start <= ram_end,
-		 "llext heaps must be page-aligned image RAM");
-#endif
-
-	idx = 0;
-	for (size_t i = 0; i < ARRAY_SIZE(ranges); i++) {
-		idx += hexagon_decompose_region(&hexagon_kernel_list[idx],
-						HEXAGON_KERNEL_MAP_RAM_ENTRIES, ranges[i].start,
-						ranges[i].end - ranges[i].start,
-						__HVM_LINEAR_R | __HVM_LINEAR_W, __HEXAGON_C_WB_L2);
+		hexagon_kernel_l1[hexagon_l1_index(base)] =
+			HEXAGON_BLOCK_PDE(base, HEXAGON_HVM_BLOCK_PERMS, __HEXAGON_C_WB_L2);
 	}
-	hexagon_linear_entry_set_chain(&hexagon_kernel_list[idx], hexagon_fixed_tail);
 
-	/* Replace the boot Table map: it is RWX everywhere. */
-	if (hexagon_vm_newmap(hexagon_kernel_list, VM_TRANS_TYPE_LINEAR,
-			      VM_TLB_INVALIDATE_TRUE) != 0) {
+	if (hexagon_page_table_newmap(hexagon_kernel_l1, VM_TLB_INVALIDATE_TRUE) != 0) {
 		k_panic();
 	}
 
 	return 0;
 }
 
-SYS_INIT(hexagon_fixed_tail_init, PRE_KERNEL_1, 0);
+SYS_INIT(hexagon_kernel_map_init, EARLY, 0);
+
+#ifdef CONFIG_USERSPACE
+
+BUILD_ASSERT(!IS_ENABLED(CONFIG_SMP),
+	     "Hexagon maps one user stack per domain table: SMP is not supported");
 
 /*
- * Only the llext heaps can change permissions, other RAM stays R|W. The
- * TLB is flushed for the current ASID only: other ASIDs may keep stale
- * entries for these pages until their map is rebuilt.
+ * Installed table, per CPU. SMP userspace would need a domain table per
+ * CPU and cross-CPU flushes, as vmclrmap() only drops the caller's ASID.
  */
+struct hexagon_mmu_cpu {
+	/* Domain whose table is installed, NULL for hexagon_kernel_l1 */
+	struct k_mem_domain *installed;
+	/* hexagon_kernel_l1 lost translations while not installed */
+	bool kernel_l1_stale;
+};
+
+static struct hexagon_mmu_cpu hexagon_mmu_cpus[CONFIG_MP_MAX_NUM_CPUS];
+
+static struct hexagon_domain_table hexagon_domain_tables[CONFIG_HEXAGON_MAX_MEM_DOMAINS]
+	__aligned(HEXAGON_MMU_L1_TABLE_SIZE);
+
+/* Domain using each table, NULL if free */
+static struct k_mem_domain *hexagon_domain_table_owner[CONFIG_HEXAGON_MAX_MEM_DOMAINS];
+
+/* No partition, for hexagon_domain_pte_build() */
+#define HEXAGON_NO_PARTITION ((uint32_t)CONFIG_MAX_DOMAIN_PARTITIONS)
+
+static inline uint32_t hexagon_kernel_pte_get(uintptr_t va)
+{
+	return hexagon_table_pte_get(hexagon_kernel_l1, va);
+}
+
+/* Called with interrupts locked */
+static struct hexagon_mmu_cpu *hexagon_mmu_cpu_get(void)
+{
+	return &hexagon_mmu_cpus[arch_curr_cpu()->id];
+}
+
+/* A table that lost translations while not installed flushes its ASID on install */
+static void hexagon_table_install(uint32_t *l1, bool *stale)
+{
+	uint32_t flag = *stale ? VM_TLB_INVALIDATE_TRUE : VM_TLB_INVALIDATE_FALSE;
+
+	if (hexagon_page_table_newmap(l1, flag) != 0) {
+		k_panic();
+	}
+	*stale = false;
+}
+
+/* Called with interrupts locked */
+static void hexagon_kernel_table_install(void)
+{
+	struct hexagon_mmu_cpu *cpu = hexagon_mmu_cpu_get();
+
+	if (cpu->installed != NULL) {
+		hexagon_table_install(hexagon_kernel_l1, &cpu->kernel_l1_stale);
+		cpu->installed = NULL;
+	}
+}
+
+/*
+ * Drop translations of [va, va + size) from the table of domain, NULL for
+ * hexagon_kernel_l1: now if it is installed, else on its next install.
+ */
+static void hexagon_table_invalidate(const struct k_mem_domain *domain, bool *stale, uintptr_t va,
+				     size_t size)
+{
+	if (hexagon_mmu_cpu_get()->installed == domain) {
+		hexagon_tlb_flush(va, size);
+	} else {
+		*stale = true;
+	}
+}
+
+static uint32_t hexagon_perms_to_pte(uint32_t perms)
+{
+	uint32_t pte = 0U;
+
+	if ((perms & HEXAGON_MMU_PERM_R) != 0U) {
+		pte |= __HVM_PTE_R;
+	}
+	if ((perms & HEXAGON_MMU_PERM_W) != 0U) {
+		pte |= __HVM_PTE_W;
+	}
+	if ((perms & HEXAGON_MMU_PERM_X) != 0U) {
+		pte |= __HVM_PTE_X;
+	}
+	if ((perms & HEXAGON_MMU_PERM_U) != 0U) {
+		pte |= __HVM_PTE_U;
+	}
+
+	return pte;
+}
+
+static uint32_t hexagon_pte_to_perms(uint32_t pte)
+{
+	uint32_t perms = 0U;
+
+	if ((pte & __HVM_PTE_R) != 0U) {
+		perms |= HEXAGON_MMU_PERM_R;
+	}
+	if ((pte & __HVM_PTE_W) != 0U) {
+		perms |= HEXAGON_MMU_PERM_W;
+	}
+	if ((pte & __HVM_PTE_X) != 0U) {
+		perms |= HEXAGON_MMU_PERM_X;
+	}
+	if ((pte & __HVM_PTE_U) != 0U) {
+		perms |= HEXAGON_MMU_PERM_U;
+	}
+
+	return perms;
+}
+
+static bool hexagon_thread_stack_contains(const struct k_thread *thread, uintptr_t va)
+{
+	uintptr_t start = ROUND_DOWN(thread->stack_info.start, CONFIG_MMU_PAGE_SIZE);
+	uintptr_t end =
+		ROUND_UP(thread->stack_info.start + thread->stack_info.size, CONFIG_MMU_PAGE_SIZE);
+
+	return (va >= start) && (va < end);
+}
+
+/*
+ * PTE of va while owner runs in user mode: its stack, else a partition
+ * other than skip_id, else the kernel's. Keeps the kernel frame and cache bits.
+ */
+static uint32_t hexagon_domain_pte_build(const struct k_mem_domain *domain,
+					 const struct k_thread *owner, uintptr_t va,
+					 uint32_t skip_id)
+{
+	uint32_t pte = hexagon_kernel_pte_get(va);
+	uint32_t frame = pte & ~HEXAGON_PTE_PERM_MASK;
+	uint32_t remaining = (uint32_t)domain->num_partitions;
+
+	if ((pte == 0U) || !hexagon_in_kernel_vm(va)) {
+		return pte;
+	}
+
+	if ((owner != NULL) && hexagon_thread_stack_contains(owner, va)) {
+		return frame | __HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_U;
+	}
+
+	for (uint32_t i = 0U; (remaining > 0U) && (i < CONFIG_MAX_DOMAIN_PARTITIONS); i++) {
+		const struct k_mem_partition *part = &domain->partitions[i];
+
+		if (part->size == 0U) {
+			continue;
+		}
+		remaining--;
+		if ((i != skip_id) && hexagon_partition_is_mappable(part) && (va >= part->start) &&
+		    ((va - part->start) < part->size)) {
+			return frame | hexagon_perms_to_pte(hexagon_partition_perms(part->attr));
+		}
+	}
+
+	return pte;
+}
+
+/* Whether a partition or owner's stack overrides a kernel PTE in [start, end) */
+static bool hexagon_domain_overlaps(const struct k_mem_domain *domain, const struct k_thread *owner,
+				    uintptr_t start, uintptr_t end)
+{
+	if ((owner != NULL) && (ROUND_DOWN(owner->stack_info.start, CONFIG_MMU_PAGE_SIZE) < end) &&
+	    (ROUND_UP(owner->stack_info.start + owner->stack_info.size, CONFIG_MMU_PAGE_SIZE) >
+	     start)) {
+		return true;
+	}
+
+	for (uint32_t i = 0U; i < CONFIG_MAX_DOMAIN_PARTITIONS; i++) {
+		const struct k_mem_partition *part = &domain->partitions[i];
+
+		if ((part->size != 0U) && (part->start < end) &&
+		    ((part->start + part->size) > start)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* Recompute domain's PTEs over the KERNEL_VM part of [start, start + size) */
+static void hexagon_domain_refresh(struct k_mem_domain *domain, uintptr_t start, size_t size,
+				   uint32_t skip_id)
+{
+	const struct k_thread *owner = domain->arch.stack_owner;
+	uintptr_t va = MAX(ROUND_DOWN(start, CONFIG_MMU_PAGE_SIZE), HEXAGON_KERNEL_VM_START);
+	uintptr_t end = MIN(ROUND_UP(start + size, CONFIG_MMU_PAGE_SIZE), HEXAGON_KERNEL_VM_END);
+	bool overlaps = hexagon_domain_overlaps(domain, owner, va, end);
+	uintptr_t flush_start = end;
+	uintptr_t flush_end = 0U;
+
+	for (; va < end; va += CONFIG_MMU_PAGE_SIZE) {
+		uint32_t *pte = hexagon_kernel_vm_pte(domain->arch.table->l2, va);
+		uint32_t old = *pte;
+
+		*pte = overlaps ? hexagon_domain_pte_build(domain, owner, va, skip_id)
+				: hexagon_kernel_pte_get(va);
+		if ((old != 0U) && (old != *pte)) {
+			flush_start = MIN(flush_start, va);
+			flush_end = va + CONFIG_MMU_PAGE_SIZE;
+		}
+	}
+
+	if (flush_start < flush_end) {
+		hexagon_table_invalidate(domain, &domain->arch.stale, flush_start,
+					 flush_end - flush_start);
+	}
+}
+
+static void hexagon_domain_refresh_stack(struct k_mem_domain *domain, const struct k_thread *thread)
+{
+	hexagon_domain_refresh(domain, thread->stack_info.start, thread->stack_info.size,
+			       HEXAGON_NO_PARTITION);
+}
+
+/* Propagate a change of kernel PTEs in [start, start + size) */
+static void hexagon_kernel_ptes_changed(uintptr_t start, size_t size)
+{
+	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
+
+	hexagon_table_invalidate(NULL, &hexagon_mmu_cpu_get()->kernel_l1_stale, start, size);
+
+	for (uint32_t i = 0U; i < CONFIG_HEXAGON_MAX_MEM_DOMAINS; i++) {
+		if (hexagon_domain_table_owner[i] != NULL) {
+			hexagon_domain_refresh(hexagon_domain_table_owner[i], start, size,
+					       HEXAGON_NO_PARTITION);
+		}
+	}
+	k_spin_unlock(&z_mem_domain_lock, key);
+}
+
+/* Table domain already owns, else a free one claimed for it */
+static struct hexagon_domain_table *hexagon_domain_table_claim(struct k_mem_domain *domain)
+{
+	uint32_t slot = CONFIG_HEXAGON_MAX_MEM_DOMAINS;
+
+	for (uint32_t i = 0U; i < CONFIG_HEXAGON_MAX_MEM_DOMAINS; i++) {
+		const struct k_mem_domain *owner = hexagon_domain_table_owner[i];
+
+		if (owner == domain) {
+			return &hexagon_domain_tables[i];
+		}
+		if ((owner == NULL) && (slot == CONFIG_HEXAGON_MAX_MEM_DOMAINS)) {
+			slot = i;
+		}
+	}
+
+	if (slot == CONFIG_HEXAGON_MAX_MEM_DOMAINS) {
+		return NULL;
+	}
+	hexagon_domain_table_owner[slot] = domain;
+
+	return &hexagon_domain_tables[slot];
+}
+
+/* Only KERNEL_VM has per-domain L2 tables */
+bool hexagon_mmu_region_supported(uintptr_t start, size_t size)
+{
+	return hexagon_range_within(start, size, HEXAGON_KERNEL_VM_START, HEXAGON_KERNEL_VM_SIZE);
+}
+
+int hexagon_mmu_domain_init(struct k_mem_domain *domain)
+{
+	struct arch_mem_domain *arch = &domain->arch;
+	struct hexagon_domain_table *table;
+
+	if (hexagon_mmu_cpu_get()->installed == domain) {
+		hexagon_kernel_table_install();
+	}
+
+	table = hexagon_domain_table_claim(domain);
+	if (table == NULL) {
+		return -ENOMEM;
+	}
+
+	(void)memcpy(table->l1, hexagon_kernel_l1, sizeof(table->l1));
+	(void)memcpy(table->l2, hexagon_kernel_vm_l2, sizeof(table->l2));
+	hexagon_kernel_vm_link(table->l1, table->l2);
+	arch->table = table;
+	arch->stack_owner = NULL;
+	/* HVM keys ASIDs on the table address, which may have been used before */
+	arch->stale = true;
+
+	return 0;
+}
+
+void hexagon_mmu_domain_deinit(struct k_mem_domain *domain)
+{
+	if (hexagon_mmu_cpu_get()->installed == domain) {
+		hexagon_kernel_table_install();
+	}
+	for (uint32_t i = 0U; i < CONFIG_HEXAGON_MAX_MEM_DOMAINS; i++) {
+		if (hexagon_domain_table_owner[i] == domain) {
+			hexagon_domain_table_owner[i] = NULL;
+		}
+	}
+}
+
+void hexagon_mmu_partition_add(struct k_mem_domain *domain, uint32_t partition_id)
+{
+	const struct k_mem_partition *part = &domain->partitions[partition_id];
+
+	hexagon_domain_refresh(domain, part->start, part->size, HEXAGON_NO_PARTITION);
+}
+
+void hexagon_mmu_partition_remove(struct k_mem_domain *domain, uint32_t partition_id)
+{
+	const struct k_mem_partition *part = &domain->partitions[partition_id];
+
+	if (hexagon_partition_is_mappable(part)) {
+		hexagon_domain_refresh(domain, part->start, part->size, partition_id);
+	}
+}
+
+/* hexagon_mmu_switch() maps the stack once the thread runs */
+void hexagon_mmu_thread_add(struct k_thread *thread)
+{
+	ARG_UNUSED(thread);
+}
+
+/* thread->mem_domain_info.mem_domain still names the domain it leaves */
+void hexagon_mmu_thread_remove(struct k_thread *thread)
+{
+	struct k_mem_domain *domain = thread->mem_domain_info.mem_domain;
+
+	if ((domain != NULL) && (domain->arch.stack_owner == thread)) {
+		domain->arch.stack_owner = NULL;
+		hexagon_domain_refresh_stack(domain, thread);
+	}
+}
+
+/*
+ * Threads of one domain share its table. Only the stack of the one in
+ * user mode is mapped U=1, so switching between them moves that mapping.
+ */
+void hexagon_mmu_switch(struct k_thread *thread)
+{
+	struct hexagon_mmu_cpu *cpu = hexagon_mmu_cpu_get();
+	struct k_mem_domain *domain;
+	struct k_thread *old_owner;
+	k_spinlock_key_t key;
+
+	if (thread == NULL) {
+		hexagon_kernel_table_install();
+		return;
+	}
+
+	domain = thread->mem_domain_info.mem_domain;
+	if ((cpu->installed == domain) && (domain->arch.stack_owner == thread)) {
+		return;
+	}
+
+	key = k_spin_lock(&z_mem_domain_lock);
+	if (cpu->installed != domain) {
+		hexagon_table_install(domain->arch.table->l1, &domain->arch.stale);
+		cpu->installed = domain;
+	}
+
+	old_owner = domain->arch.stack_owner;
+	if (old_owner != thread) {
+		domain->arch.stack_owner = thread;
+		if (old_owner != NULL) {
+			hexagon_domain_refresh_stack(domain, old_owner);
+		}
+		hexagon_domain_refresh_stack(domain, thread);
+	}
+	k_spin_unlock(&z_mem_domain_lock, key);
+}
+
+/*
+ * The domain table holds the translation of thread once it maps its
+ * stack, otherwise build what the table will hold when thread runs.
+ */
+uint32_t hexagon_mmu_user_perms(const struct k_thread *thread, uintptr_t va, uintptr_t *end)
+{
+	const struct k_mem_domain *domain = thread->mem_domain_info.mem_domain;
+	uint32_t pte;
+
+	*end = ROUND_DOWN(va, CONFIG_MMU_PAGE_SIZE) + CONFIG_MMU_PAGE_SIZE;
+
+	if (domain->arch.stack_owner == thread) {
+		pte = hexagon_table_pte_get(domain->arch.table->l1, va);
+	} else {
+		pte = hexagon_domain_pte_build(domain, thread, va, HEXAGON_NO_PARTITION);
+	}
+
+	return (pte == 0U) ? 0U : hexagon_pte_to_perms(pte);
+}
+
+#else
+
+static void hexagon_kernel_ptes_changed(uintptr_t start, size_t size)
+{
+	hexagon_tlb_flush(start, size);
+}
+
+#endif /* CONFIG_USERSPACE */
+
+/* The linker places the llext heap unless LLEXT_CUSTOM_HEAP_PLACEMENT */
+static bool hexagon_in_llext_heap(uintptr_t addr, size_t size)
+{
+	return IS_ENABLED(CONFIG_LLEXT) && !IS_ENABLED(CONFIG_LLEXT_CUSTOM_HEAP_PLACEMENT) &&
+	       hexagon_range_within(addr, size, (uintptr_t)__llext_heap_region_start,
+				    (uintptr_t)__llext_heap_region_end -
+					    (uintptr_t)__llext_heap_region_start);
+}
+
+/* Only the llext heaps can change permissions, other RAM stays R|W */
 static int hexagon_mmu_set_perms(uintptr_t addr, size_t size, uint32_t flags)
 {
-	uint32_t xwru = __HVM_LINEAR_R;
+	uint32_t perms = __HVM_PTE_R;
 
 	if (!hexagon_in_llext_heap(addr, size)) {
-		return (flags & K_MEM_PERM_EXEC) != 0U ? -ENOTSUP : 0;
+		return ((flags & K_MEM_PERM_EXEC) != 0U) ? -ENOTSUP : 0;
 	}
 
 	__ASSERT(IS_ALIGNED(addr, CONFIG_MMU_PAGE_SIZE) && IS_ALIGNED(size, CONFIG_MMU_PAGE_SIZE),
 		 "unaligned range %#lx+%#zx", addr, size);
 
 	if ((flags & K_MEM_PERM_RW) != 0U) {
-		xwru |= __HVM_LINEAR_W;
+		perms |= __HVM_PTE_W;
 	}
 	if ((flags & K_MEM_PERM_EXEC) != 0U) {
-		xwru |= __HVM_LINEAR_X;
+		perms |= __HVM_PTE_X;
 	}
 
-	for (uintptr_t pa = addr; pa < addr + size; pa += CONFIG_MMU_PAGE_SIZE) {
-		size_t page = (pa - hexagon_tail_ram.start) / CONFIG_MMU_PAGE_SIZE;
+	for (size_t offset = 0U; offset < size; offset += CONFIG_MMU_PAGE_SIZE) {
+		uint32_t *pte = hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, addr + offset);
 
-		hexagon_linear_entry_set_xwru(&hexagon_tail_ram.pages[page], xwru);
+		*pte = (*pte & ~HEXAGON_PTE_PERM_MASK) | perms;
 	}
 
-	/* vmclrmap has no memory clobber: write the entries out first */
-	compiler_barrier();
-	(void)hexagon_vm_clrmap((void *)addr, size);
+	hexagon_kernel_ptes_changed(addr, size);
 
 	return 0;
 }
@@ -461,249 +594,3 @@ int hexagon_kernel_phys_get(uintptr_t va, uintptr_t *pa)
 
 	return 0;
 }
-
-#ifdef CONFIG_USERSPACE
-
-BUILD_ASSERT(!IS_ENABLED(CONFIG_SMP),
-	     "Hexagon tracks one installed memory map: SMP is not supported");
-
-/* User thread whose map is installed. NULL means hexagon_kernel_list is active. */
-static struct k_thread *hexagon_map_thread;
-
-static uint32_t hexagon_perms_to_xwru(uint32_t perms)
-{
-	uint32_t xwru = 0U;
-
-	if ((perms & HEXAGON_MMU_PERM_R) != 0U) {
-		xwru |= __HVM_LINEAR_R;
-	}
-	if ((perms & HEXAGON_MMU_PERM_W) != 0U) {
-		xwru |= __HVM_LINEAR_W;
-	}
-	if ((perms & HEXAGON_MMU_PERM_X) != 0U) {
-		xwru |= __HVM_LINEAR_X;
-	}
-	if ((perms & HEXAGON_MMU_PERM_U) != 0U) {
-		xwru |= __HVM_LINEAR_U;
-	}
-
-	return xwru;
-}
-
-static uint32_t hexagon_xwru_to_perms(uint32_t xwru)
-{
-	uint32_t perms = 0U;
-
-	if ((xwru & __HVM_LINEAR_R) != 0U) {
-		perms |= HEXAGON_MMU_PERM_R;
-	}
-	if ((xwru & __HVM_LINEAR_W) != 0U) {
-		perms |= HEXAGON_MMU_PERM_W;
-	}
-	if ((xwru & __HVM_LINEAR_X) != 0U) {
-		perms |= HEXAGON_MMU_PERM_X;
-	}
-	if ((xwru & __HVM_LINEAR_U) != 0U) {
-		perms |= HEXAGON_MMU_PERM_U;
-	}
-
-	return perms;
-}
-
-/*
- * Fall back to the kernel map so the active list may be rewritten. It
- * never changes after boot, so its TLB entries stay.
- */
-static void hexagon_mem_domain_uninstall(void)
-{
-	if (hexagon_map_thread == NULL) {
-		return;
-	}
-
-	if (hexagon_vm_newmap(hexagon_kernel_list, VM_TRANS_TYPE_LINEAR,
-			      VM_TLB_INVALIDATE_FALSE) != 0) {
-		k_panic();
-	}
-	hexagon_map_thread = NULL;
-}
-
-/*
- * Rebuild domain->arch.list: one dense run of entries per non-empty,
- * mappable partition, then a chain link to the shared fixed tail.
- * Each member user thread reaches it through its own map
- * (hexagon_thread_map_rebuild()).
- *
- * Entries are packed densely: a zero-valued gap entry would look like
- * the all-zero terminator to the HVM walker and truncate the list.
- *
- * HVM walks the installed list on every TLB miss, kernel-mode ones
- * included, so never rewrite it in place while installed. Every member
- * map is marked stale so its next install invalidates its ASID.
- */
-static void hexagon_mem_domain_rebuild(struct k_mem_domain *domain, int skip_id)
-{
-	struct hexagon_linear_entry *list = domain->arch.list;
-	uint32_t idx = 0;
-	int remaining_partitions = domain->num_partitions;
-	struct k_thread *thread;
-
-	if (hexagon_map_thread != NULL &&
-	    hexagon_map_thread->mem_domain_info.mem_domain == domain) {
-		hexagon_mem_domain_uninstall();
-	}
-
-	for (int i = 0; remaining_partitions > 0 && i < CONFIG_MAX_DOMAIN_PARTITIONS; i++) {
-		const struct k_mem_partition *part = &domain->partitions[i];
-
-		if (part->size == 0) {
-			continue;
-		}
-		remaining_partitions--;
-		if (i == skip_id || !hexagon_partition_is_mappable(part)) {
-			continue;
-		}
-
-		idx += hexagon_decompose_region(
-			&list[idx], HEXAGON_MEM_DOMAIN_PARTITION_ENTRIES, part->start, part->size,
-			hexagon_perms_to_xwru(hexagon_partition_perms(part->attr)),
-			__HEXAGON_C_WB_L2);
-	}
-
-	hexagon_linear_entry_set_chain(&list[idx], hexagon_fixed_tail);
-
-	SYS_DLIST_FOR_EACH_CONTAINER(&domain->thread_mem_domain_list, thread,
-				     mem_domain_info.thread_mem_domain_node) {
-		thread->arch.mmu.map_stale = 1;
-	}
-}
-
-/*
- * Rebuild the map of thread: put the thread's stack first, then chain to
- * its domain list. Threads in one domain share its partitions and fixed
- * tail, but each has a private stack map and ASID:
- *
- *   Thread A: [A stack] --chain--+
- *                                 +--> [domain partitions] --> [fixed tail]
- *   Thread B: [B stack] --chain--+
- *
- * The stack comes first so it wins over an overlapping partition in the
- * first-match-wins walk. HVM keys ASIDs on the list address, so no
- * thread maps another's stack.
- */
-void hexagon_mmu_thread_add(struct k_thread *thread)
-{
-	struct hexagon_linear_entry *map = thread->arch.mmu.map;
-	uintptr_t stack_addr = thread->stack_info.start;
-	size_t stack_size = thread->stack_info.size;
-	uint32_t idx;
-
-	if (hexagon_map_thread == thread) {
-		hexagon_mem_domain_uninstall();
-	}
-
-	hexagon_align_region_to_page(&stack_addr, &stack_size);
-
-	idx = hexagon_decompose_region(map, CONFIG_HEXAGON_USER_STACK_ENTRIES, stack_addr,
-				       stack_size, __HVM_LINEAR_R | __HVM_LINEAR_W | __HVM_LINEAR_U,
-				       __HEXAGON_C_WB_L2);
-
-	hexagon_linear_entry_set_chain(&map[idx], thread->mem_domain_info.mem_domain->arch.list);
-	thread->arch.mmu.map_stale = 1;
-}
-
-/* Partitions can lie anywhere */
-bool hexagon_mmu_region_supported(uintptr_t start, size_t size)
-{
-	ARG_UNUSED(start);
-	ARG_UNUSED(size);
-
-	return true;
-}
-
-int hexagon_mmu_domain_init(struct k_mem_domain *domain)
-{
-	hexagon_mem_domain_rebuild(domain, -1);
-	return 0;
-}
-
-/*
- * The core only deinits a domain once every member thread is gone,
- * and each one already uninstalled its map on removal, so nothing
- * should still point at domain->arch.list. Uninstall anyway as a
- * belt-and-suspenders check, then zero the list to a bare terminator
- * so a stale chain into it maps nothing.
- */
-void hexagon_mmu_domain_deinit(struct k_mem_domain *domain)
-{
-	if (hexagon_map_thread != NULL &&
-	    hexagon_map_thread->mem_domain_info.mem_domain == domain) {
-		hexagon_mem_domain_uninstall();
-	}
-
-	(void)memset(domain->arch.list, 0, sizeof(domain->arch.list));
-}
-
-void hexagon_mmu_partition_add(struct k_mem_domain *domain, uint32_t partition_id)
-{
-	ARG_UNUSED(partition_id);
-
-	hexagon_mem_domain_rebuild(domain, -1);
-}
-
-void hexagon_mmu_partition_remove(struct k_mem_domain *domain, uint32_t partition_id)
-{
-	hexagon_mem_domain_rebuild(domain, (int)partition_id);
-}
-
-/*
- * Later rebuilds of its old domain no longer mark the map of thread
- * stale: stop using it until hexagon_mmu_thread_add() rebuilds it.
- */
-void hexagon_mmu_thread_remove(struct k_thread *thread)
-{
-	if (hexagon_map_thread == thread) {
-		hexagon_mem_domain_uninstall();
-	}
-}
-
-/*
- * Resuming the thread whose map is installed is a no-op. Every rebuild
- * of that map, or of the domain list it chains to, uninstalls it first,
- * so the installed map is never stale.
- */
-void hexagon_mmu_switch(struct k_thread *thread)
-{
-	if (thread == NULL) {
-		hexagon_mem_domain_uninstall();
-		return;
-	}
-
-	if (thread == hexagon_map_thread) {
-		return;
-	}
-
-	if (hexagon_vm_newmap(thread->arch.mmu.map, VM_TRANS_TYPE_LINEAR,
-			      (thread->arch.mmu.map_stale != 0U) ? VM_TLB_INVALIDATE_TRUE
-								 : VM_TLB_INVALIDATE_FALSE) != 0) {
-		k_panic();
-	}
-
-	thread->arch.mmu.map_stale = 0;
-	hexagon_map_thread = thread;
-}
-
-/* Walk the map of thread, the one HVM enforces on its user-mode accesses */
-uint32_t hexagon_mmu_user_perms(const struct k_thread *thread, uintptr_t va, uintptr_t *end)
-{
-	const struct hexagon_linear_entry *entry = hexagon_linear_lookup(thread->arch.mmu.map, va);
-
-	if (entry == NULL) {
-		return 0U;
-	}
-
-	*end = hexagon_linear_entry_end(entry);
-
-	return hexagon_xwru_to_perms(hexagon_linear_entry_xwru(entry));
-}
-
-#endif /* CONFIG_USERSPACE */

@@ -171,9 +171,6 @@ struct _thread_arch {
 	void *user_p2;
 	void *user_p3;
 
-	/* Translation backend state */
-	struct hexagon_mmu_thread mmu;
-
 	/*
 	 * Dedicated kernel-mode stack used while executing in kernel mode
 	 * (trap0/exception handling); see arch_user_mode_enter()'s comment

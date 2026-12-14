@@ -16,43 +16,21 @@
 
 #if !defined(_ASMLANGUAGE) && defined(CONFIG_USERSPACE)
 
-#include <zephyr/types.h>
-#include <hexagon_vm.h>
+#include <stdbool.h>
 
-/*
- * Per-partition entry budget for the greedy largest-aligned-size-class
- * decomposition of a partition into VM_TRANS_TYPE_LINEAR entries. A
- * well-aligned region (the common case) needs exactly one entry. The
- * budget also covers oddly-aligned or sized regions. Running out
- * mid-region is logged and stops early rather than treating it as
- * fatal.
- */
-#define HEXAGON_MEM_DOMAIN_PARTITION_ENTRIES 4
+struct k_thread;
+struct hexagon_domain_table;
 
 /**
  * @brief Architecture-specific memory domain data.
  *
- * list holds one dense run of VM_TRANS_TYPE_LINEAR entries per
- * partition, then a chain entry to the shared fixed tail. It is never
- * installed itself: each member user thread's own map chains to it.
+ * Page table from a static pool, mapping the partitions and the user
+ * stack of stack_owner. stale: lost translations while not installed.
  */
 struct arch_mem_domain {
-	struct hexagon_linear_entry
-		list[(CONFIG_MAX_DOMAIN_PARTITIONS * HEXAGON_MEM_DOMAIN_PARTITION_ENTRIES) + 1]
-		__aligned(8);
-};
-
-/**
- * @brief Per-thread MMU data.
- *
- * Linear map installed while the thread runs in user mode: its own
- * stack, then a chain entry to its memory domain's list. map_stale is
- * set whenever either changes, so the next install invalidates this
- * map's HVM ASID.
- */
-struct hexagon_mmu_thread {
-	uint8_t map_stale;
-	struct hexagon_linear_entry map[CONFIG_HEXAGON_USER_STACK_ENTRIES + 1] __aligned(8);
+	struct hexagon_domain_table *table;
+	struct k_thread *stack_owner;
+	bool stale;
 };
 
 #endif /* !_ASMLANGUAGE && CONFIG_USERSPACE */
