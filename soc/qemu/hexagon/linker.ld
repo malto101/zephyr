@@ -55,6 +55,7 @@ SECTIONS
 
     GROUP_START(ROMABLE_REGION)
     __rom_region_start = DT_REG_ADDR(DT_CHOSEN(zephyr_sram));
+    z_mapped_start = __rom_region_start;
 
     /* Reset vector must be at the beginning */
     SECTION_PROLOGUE(.reset.__start,,)
@@ -125,7 +126,6 @@ SECTIONS
     _app_smem_rom_start = LOADADDR(_APP_SMEM_SECTION_NAME);
 
     _image_ram_start = _app_smem_start;
-    z_mapped_start = _app_smem_start;
 #endif /* CONFIG_USERSPACE */
 
     /*
@@ -146,7 +146,6 @@ SECTIONS
         MMU_PAGE_ALIGN
 #ifndef CONFIG_USERSPACE
         _image_ram_start = .;
-        z_mapped_start = .;
 #endif
         __data_region_start = .;
         __data_start = .;
