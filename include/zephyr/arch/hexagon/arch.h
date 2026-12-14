@@ -82,6 +82,17 @@ static inline void arch_nop(void)
 	__asm__ volatile("nop");
 }
 
+#ifdef CONFIG_MMU
+/* VM_TRANS_TYPE_TABLE geometry: 1024-entry tables, 4MB per L1 entry */
+#define HEXAGON_MMU_PT_ENTRIES 1024U
+#define HEXAGON_MMU_PT_SIZE    (HEXAGON_MMU_PT_ENTRIES * sizeof(uint32_t))
+#define HEXAGON_MMU_L1_SHIFT   22U
+
+/* L1 entries covering KERNEL_VM */
+#define HEXAGON_KERNEL_VM_L1_FIRST  (CONFIG_KERNEL_VM_BASE >> HEXAGON_MMU_L1_SHIFT)
+#define HEXAGON_KERNEL_VM_L2_TABLES (CONFIG_KERNEL_VM_SIZE >> HEXAGON_MMU_L1_SHIFT)
+#endif
+
 #ifdef CONFIG_USERSPACE
 /*
  * A user thread's stack is mapped U=1 in whole MMU pages, so it must
@@ -120,14 +131,16 @@ typedef uint32_t k_mem_partition_attr_t;
 /**
  * @brief Architecture-specific memory domain data.
  *
- * list holds one dense run of VM_TRANS_TYPE_LINEAR entries per
- * partition, then a chain entry to the shared fixed tail. It is never
- * installed itself: each member user thread's own map chains to it.
+ * The domain's page table, taken from a static pool. l1 shares the
+ * kernel's L1 entries outside KERNEL_VM and points at l2 inside it. l2
+ * maps the domain's partitions and the user stack of stack_owner, the
+ * member thread running in user mode, over the kernel's translations.
  */
 struct arch_mem_domain {
-	struct hexagon_linear_entry
-		list[(CONFIG_MAX_DOMAIN_PARTITIONS * HEXAGON_MEM_DOMAIN_PARTITION_ENTRIES) + 1]
-		__aligned(8);
+	uint32_t *l1;
+	uint32_t (*l2)[HEXAGON_MMU_PT_ENTRIES];
+	struct k_thread *stack_owner;
+	bool stale;
 };
 
 typedef struct arch_mem_domain arch_mem_domain_t;

@@ -7,34 +7,98 @@
 #ifndef ZEPHYR_ARCH_HEXAGON_INCLUDE_HEXAGON_MMU_H_
 #define ZEPHYR_ARCH_HEXAGON_INCLUDE_HEXAGON_MMU_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <zephyr/arch/hexagon/arch.h>
+#include <zephyr/sys/util.h>
 #include <hexagon_vm.h>
 
-/* Linear list every installed map ends with, see mmu.c. */
-extern struct hexagon_linear_entry hexagon_fixed_tail[];
+#ifdef CONFIG_MMU
 
-/* Map installed while no user thread's map is. */
-extern struct hexagon_linear_entry hexagon_kernel_map[];
+#define HEXAGON_MMU_PAGE_SHIFT 12U
+#define HEXAGON_MMU_L1_SIZE    BIT(HEXAGON_MMU_L1_SHIFT)
 
-/* Round [*addr, *addr + *size) outward to whole 4KB pages. */
-void hexagon_align_region_to_page(uintptr_t *addr, size_t *size);
+#define HEXAGON_KERNEL_VM_START ((uintptr_t)CONFIG_KERNEL_VM_BASE)
+#define HEXAGON_KERNEL_VM_END   (HEXAGON_KERNEL_VM_START + (uintptr_t)CONFIG_KERNEL_VM_SIZE)
 
-/*
- * Map the page-aligned [addr, addr + size) 1:1 with at most max_entries
- * linear entries written to entries[]. Return the number used.
- */
-uint32_t hexagon_decompose_region(struct hexagon_linear_entry *entries, uint32_t max_entries,
-				  uintptr_t addr, size_t size, uint32_t xwru, uint32_t cache_attr);
+#define HEXAGON_PTE_ADDR_MASK (~((uint32_t)CONFIG_MMU_PAGE_SIZE - 1U))
+#define HEXAGON_PTE_PERM_MASK                                                                      \
+	((uint32_t)__HVM_PTE_R | (uint32_t)__HVM_PTE_W | (uint32_t)__HVM_PTE_X |                   \
+	 (uint32_t)__HVM_PTE_U)
+
+/* Kernel L1 table, installed while no memory domain's is */
+extern uint32_t hexagon_kernel_l1[HEXAGON_MMU_PT_ENTRIES];
+
+static inline uint32_t hexagon_pte_encode(uintptr_t pa, uint32_t perms, uint32_t cache_attr)
+{
+	return ((uint32_t)pa & HEXAGON_PTE_ADDR_MASK) | perms | (cache_attr << __HVM_PTE_C_SHIFT);
+}
+
+static inline bool hexagon_in_kernel_vm(uintptr_t va)
+{
+	return (va >= HEXAGON_KERNEL_VM_START) && (va < HEXAGON_KERNEL_VM_END);
+}
+
+static inline uint32_t hexagon_l1_index(uintptr_t va)
+{
+	return (uint32_t)(va >> HEXAGON_MMU_L1_SHIFT);
+}
+
+static inline uint32_t hexagon_l2_index(uintptr_t va)
+{
+	return (uint32_t)(va >> HEXAGON_MMU_PAGE_SHIFT) & (HEXAGON_MMU_PT_ENTRIES - 1U);
+}
+
+/* Index of va's L2 table among the KERNEL_VM ones */
+static inline uint32_t hexagon_kernel_vm_l2_index(uintptr_t va)
+{
+	return (uint32_t)((va - HEXAGON_KERNEL_VM_START) >> HEXAGON_MMU_L1_SHIFT);
+}
+
+/* L2 table of an L1 entry, NULL for a block or an invalid entry */
+static inline uint32_t *hexagon_pde_to_l2(uint32_t pde)
+{
+	if ((pde & __HVM_PDE_S_MASK) != (uint32_t)__HVM_PDE_S_4KB) {
+		return NULL;
+	}
+
+	return (uint32_t *)(uintptr_t)(pde & HEXAGON_PTE_ADDR_MASK);
+}
+
+static inline uint32_t hexagon_l2_to_pde(const uint32_t *l2)
+{
+	return (uint32_t)(uintptr_t)l2 | (uint32_t)__HVM_PDE_S_4KB;
+}
+
+/* Kernel translation of va: a PTE, a block L1 entry, or 0 if unmapped */
+static inline uint32_t hexagon_kernel_pte_get(uintptr_t va)
+{
+	uint32_t pde = hexagon_kernel_l1[hexagon_l1_index(va)];
+	const uint32_t *l2 = hexagon_pde_to_l2(pde);
+
+	if (l2 != NULL) {
+		return l2[hexagon_l2_index(va)];
+	}
+
+	return ((pde & __HVM_PDE_S_MASK) == __HVM_PDE_S_INVALID) ? 0U : pde;
+}
 
 /**
  * @brief Set the K_MEM_PERM_* permissions of page-aligned memory.
  *
- * Only llext heap pages can change, other RAM stays R|W.
+ * Only llext heap pages can change, other RAM stays RW.
  *
  * @retval 0 Permissions set, or left unchanged outside the llext heaps.
  * @retval -ENOTSUP K_MEM_PERM_EXEC requested outside the llext heaps.
  */
 int hexagon_mmu_set_perms(uintptr_t addr, size_t size, uint32_t flags);
+
+#ifdef CONFIG_USERSPACE
+/* Propagate changed kernel PTEs in KERNEL_VM to every table and flush them */
+void hexagon_domains_sync(uintptr_t start, size_t size);
+#endif
+
+#endif /* CONFIG_MMU */
 
 #endif /* ZEPHYR_ARCH_HEXAGON_INCLUDE_HEXAGON_MMU_H_ */
