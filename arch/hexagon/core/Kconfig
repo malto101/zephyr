@@ -66,6 +66,20 @@ config HEXAGON_MMU
 	  pages over KERNEL_VM, which must hold the kernel image and every
 	  runtime mapping.
 
+config HEXAGON_KERNEL_NON_IDENTITY_MAP
+	bool "Link the kernel away from its physical address"
+	depends on HEXAGON_MMU
+	help
+	  Link the kernel at KERNEL_VM_BASE instead of the zephyr,sram base
+	  it is loaded at. Use it to keep the kernel's virtual addresses
+	  independent of the image's load address, or to check that code
+	  hands HVM and DMA masters physical addresses from
+	  k_mem_phys_addr(). Without it, virtual and physical addresses of
+	  the kernel are equal.
+
+config KERNEL_VM_BASE
+	default 0xc0000000 if HEXAGON_KERNEL_NON_IDENTITY_MAP
+
 config HEXAGON_H2_KERNEL_BASE
 	hex "H2 hypervisor kernel image base address"
 	depends on HEXAGON_MMU

@@ -25,6 +25,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <zephyr/kernel/mm.h>
 
 #define HEXAGON_MMU_PT_SIZE (HEXAGON_MMU_PT_ENTRIES * sizeof(uint32_t))
 
@@ -82,18 +83,20 @@ static inline uint32_t *hexagon_pde_to_l2(uint32_t pde)
 		return NULL;
 	}
 
-	return (uint32_t *)(uintptr_t)(pde & HEXAGON_PTE_ADDR_MASK);
+	return (uint32_t *)K_MEM_VIRT_ADDR((uintptr_t)(pde & HEXAGON_PTE_ADDR_MASK));
 }
 
+/* Tables are in the kernel image, HVM walks them by physical address */
 static inline uint32_t hexagon_l2_to_pde(const uint32_t *l2)
 {
-	return (uint32_t)(uintptr_t)l2 | (uint32_t)__HVM_PDE_S_4KB;
+	return (uint32_t)K_MEM_PHYS_ADDR((uintptr_t)l2) | (uint32_t)__HVM_PDE_S_4KB;
 }
 
 /* Install the table at l1 */
 static inline int32_t hexagon_page_table_newmap(uint32_t *l1, uint32_t tlb_flush_flag)
 {
-	return hexagon_vm_newmap(l1, VM_TRANS_TYPE_TABLE, tlb_flush_flag);
+	return hexagon_vm_newmap((void *)K_MEM_PHYS_ADDR((uintptr_t)l1), VM_TRANS_TYPE_TABLE,
+				 tlb_flush_flag);
 }
 
 /* Kernel translation of va: a PTE, a block L1 entry, or 0 if unmapped */
