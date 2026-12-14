@@ -96,14 +96,14 @@ int hexagon_mmu_domain_init(struct k_mem_domain *domain);
 /* Release the translation of domain, which has no threads left */
 void hexagon_mmu_domain_deinit(struct k_mem_domain *domain);
 
-/* Map partition_id, already recorded and mappable */
-void hexagon_mmu_partition_add(struct k_mem_domain *domain, uint32_t partition_id);
+/* Map partition_id, already recorded and mappable; -ENOMEM if out of L2 tables */
+int hexagon_mmu_partition_add(struct k_mem_domain *domain, uint32_t partition_id);
 
 /* Unmap partition_id, before the core clears it */
 void hexagon_mmu_partition_remove(struct k_mem_domain *domain, uint32_t partition_id);
 
 /* thread, in user mode, joined its domain or is dropping to user mode */
-void hexagon_mmu_thread_add(struct k_thread *thread);
+int hexagon_mmu_thread_add(struct k_thread *thread);
 
 /* thread is leaving mem_domain_info.mem_domain, already unlinked from it */
 void hexagon_mmu_thread_remove(struct k_thread *thread);

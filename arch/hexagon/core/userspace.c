@@ -250,9 +250,12 @@ void arch_user_mode_enter(k_thread_entry_t user_entry, void *p1, void *p2, void 
 	thread->arch.priv_level = 1;
 
 	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
+	/* On failure the thread faults on first stack access */
+	int ret = hexagon_mmu_thread_add(thread);
 
-	hexagon_mmu_thread_add(thread);
 	k_spin_unlock(&z_mem_domain_lock, key);
+	__ASSERT(ret == 0, "no translation for the user stack: %d", ret);
+	ARG_UNUSED(ret);
 
 	/* Install the translation before dropping privilege */
 	z_hexagon_mem_domain_switch();
@@ -471,8 +474,7 @@ int arch_mem_domain_partition_add(struct k_mem_domain *domain, uint32_t partitio
 		return -EINVAL;
 	}
 
-	hexagon_mmu_partition_add(domain, partition_id);
-	return 0;
+	return hexagon_mmu_partition_add(domain, partition_id);
 }
 
 /* Called before the core clears partitions[partition_id] */
@@ -486,7 +488,7 @@ int arch_mem_domain_partition_remove(struct k_mem_domain *domain, uint32_t parti
 int arch_mem_domain_thread_add(struct k_thread *thread)
 {
 	if (thread->arch.priv_level != 0) {
-		hexagon_mmu_thread_add(thread);
+		return hexagon_mmu_thread_add(thread);
 	}
 	return 0;
 }
