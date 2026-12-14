@@ -463,8 +463,8 @@ static struct k_mem_domain *hexagon_domain_table_owner[CONFIG_HEXAGON_MAX_MEM_DO
  */
 static void hexagon_table_install(uint32_t *l1, bool *stale)
 {
-	if (hexagon_vm_newmap(l1, VM_TRANS_TYPE_TABLE,
-			      *stale ? VM_TLB_INVALIDATE_TRUE : VM_TLB_INVALIDATE_FALSE) != 0) {
+	if (hexagon_table_newmap(l1, *stale ? VM_TLB_INVALIDATE_TRUE : VM_TLB_INVALIDATE_FALSE) !=
+	    0) {
 		k_panic();
 	}
 	*stale = false;

@@ -66,6 +66,11 @@ config HEXAGON_MMU
 	  pages over KERNEL_VM, which must hold the kernel image and every
 	  runtime mapping.
 
+	  KERNEL_VM_BASE defaults to the zephyr,sram base, mapping the kernel
+	  1:1. A SoC or board may move it elsewhere, 4MB-aligned to SRAM and
+	  not overlapping it, to link the kernel there while it is still
+	  loaded in SRAM.
+
 config HEXAGON_H2_KERNEL_BASE
 	hex "H2 hypervisor kernel image base address"
 	depends on HEXAGON_MMU
