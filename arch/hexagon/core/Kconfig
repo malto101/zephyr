@@ -149,4 +149,11 @@ config HEXAGON_MMU_DOMAIN_L2_TABLES
 	  uses the kernel's L2 table for a 4MB slot of KERNEL_VM until a
 	  partition or user stack lands in it, then takes a private copy.
 
+config HEXAGON_MMU_TABLE_STATS
+	bool "Page table statistics"
+	depends on HEXAGON_MMU
+	help
+	  Track page table pool usage, read with hexagon_mmu_table_stats_get().
+	  Useful to size HEXAGON_MAX_MEM_DOMAINS and the L2 table pools.
+
 endif # CPU_HAS_MMU

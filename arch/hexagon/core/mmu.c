@@ -32,6 +32,7 @@
 #include <zephyr/init.h>
 #include <zephyr/kernel/mm.h>
 #include <zephyr/linker/linker-defs.h>
+#include <zephyr/arch/hexagon/mmu.h>
 #include <kernel_internal.h>
 #include <hexagon_vm.h>
 #include <hexagon_mmu.h>
@@ -88,6 +89,16 @@ static uint32_t hexagon_kernel_l1[HEXAGON_MMU_L1_ENTRIES] __aligned(HEXAGON_MMU_
 
 static hexagon_kernel_vm_l2_t hexagon_kernel_vm_l2 __aligned(HEXAGON_MMU_L2_TABLE_SIZE);
 
+/* Updated under the pool locks */
+static struct hexagon_mmu_table_stats hexagon_stats __unused;
+
+#ifdef CONFIG_HEXAGON_MMU_TABLE_STATS
+void hexagon_mmu_table_stats_get(struct hexagon_mmu_table_stats *stats)
+{
+	*stats = hexagon_stats;
+}
+#endif
+
 /* Map image pages [start, end), keeping pages already mapped by an earlier region */
 static void hexagon_kernel_map_pages(uintptr_t start, uintptr_t end, uint32_t perms)
 {
@@ -138,6 +149,21 @@ static int hexagon_kernel_map_init(void)
 SYS_INIT(hexagon_kernel_map_init, EARLY, 0);
 
 #ifdef CONFIG_USERSPACE
+
+static void hexagon_stat_claim(uint32_t *used, uint32_t *peak)
+{
+	if (IS_ENABLED(CONFIG_HEXAGON_MMU_TABLE_STATS)) {
+		(*used)++;
+		*peak = MAX(*peak, *used);
+	}
+}
+
+static void hexagon_stat_release(uint32_t *used)
+{
+	if (IS_ENABLED(CONFIG_HEXAGON_MMU_TABLE_STATS)) {
+		(*used)--;
+	}
+}
 
 BUILD_ASSERT(!IS_ENABLED(CONFIG_SMP),
 	     "Hexagon maps one user stack per domain table: SMP is not supported");
@@ -287,6 +313,8 @@ static uint32_t *hexagon_domain_l2_get(struct k_mem_domain *domain, uintptr_t va
 	for (uint32_t j = 0U; alloc && (j < CONFIG_HEXAGON_MMU_DOMAIN_L2_TABLES); j++) {
 		if (hexagon_domain_l2_owner[j] == NULL) {
 			hexagon_domain_l2_owner[j] = domain;
+			hexagon_stat_claim(&hexagon_stats.domain_l2_tables,
+					   &hexagon_stats.domain_l2_tables_peak);
 			(void)memcpy(hexagon_domain_l2[j], hexagon_pde_to_l2(hexagon_kernel_l1[i]),
 				     HEXAGON_MMU_L2_TABLE_SIZE);
 			/* Copy must be visible before HVM walks it */
@@ -472,6 +500,7 @@ static struct hexagon_domain_table *hexagon_domain_table_claim(struct k_mem_doma
 		return NULL;
 	}
 	hexagon_domain_table_owner[slot] = domain;
+	hexagon_stat_claim(&hexagon_stats.domain_tables, &hexagon_stats.domain_tables_peak);
 
 	return &hexagon_domain_tables[slot];
 }
@@ -513,11 +542,13 @@ void hexagon_mmu_domain_deinit(struct k_mem_domain *domain)
 	for (uint32_t i = 0U; i < CONFIG_HEXAGON_MAX_MEM_DOMAINS; i++) {
 		if (hexagon_domain_table_owner[i] == domain) {
 			hexagon_domain_table_owner[i] = NULL;
+			hexagon_stat_release(&hexagon_stats.domain_tables);
 		}
 	}
 	for (uint32_t i = 0U; i < CONFIG_HEXAGON_MMU_DOMAIN_L2_TABLES; i++) {
 		if (hexagon_domain_l2_owner[i] == domain) {
 			hexagon_domain_l2_owner[i] = NULL;
+			hexagon_stat_release(&hexagon_stats.domain_l2_tables);
 		}
 	}
 }
@@ -709,6 +740,9 @@ static uint32_t *hexagon_device_l2_alloc(void)
 #if CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES > 0
 	if (hexagon_device_l2_used < CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES) {
 		hexagon_device_l2_used++;
+		if (IS_ENABLED(CONFIG_HEXAGON_MMU_TABLE_STATS)) {
+			hexagon_stats.device_l2_tables = hexagon_device_l2_used;
+		}
 		return hexagon_device_l2[hexagon_device_l2_used - 1U];
 	}
 #endif
@@ -777,6 +811,9 @@ static int hexagon_device_map(uintptr_t va, size_t size, uint32_t perms, uint32_
 			bool whole = (page == slot) && (slot_end == (slot + HEXAGON_MMU_L1_SIZE));
 
 			l2 = whole ? NULL : hexagon_device_l2_alloc();
+			if (!whole && (l2 == NULL) && IS_ENABLED(CONFIG_HEXAGON_MMU_TABLE_STATS)) {
+				hexagon_stats.device_fallback_blocks++;
+			}
 			*pde = (l2 == NULL) ? HEXAGON_BLOCK_PDE((uint32_t)slot, perms, cache_attr)
 					    : hexagon_l2_to_pde(l2);
 		}
