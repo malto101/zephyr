@@ -120,14 +120,16 @@ typedef uint32_t k_mem_partition_attr_t;
 /**
  * @brief Architecture-specific memory domain data.
  *
- * list holds one dense run of VM_TRANS_TYPE_LINEAR entries per
- * partition, then a chain entry to the shared fixed tail. It is never
- * installed itself: each member user thread's own map chains to it.
+ * The domain's translation table, taken from a static pool. It maps the
+ * domain's partitions and the user stack of stack_owner, the member
+ * thread running in user mode, over the kernel's translations.
  */
+struct hexagon_domain_table;
+
 struct arch_mem_domain {
-	struct hexagon_linear_entry
-		list[(CONFIG_MAX_DOMAIN_PARTITIONS * HEXAGON_MEM_DOMAIN_PARTITION_ENTRIES) + 1]
-		__aligned(8);
+	struct hexagon_domain_table *table;
+	struct k_thread *stack_owner;
+	bool stale;
 };
 
 typedef struct arch_mem_domain arch_mem_domain_t;

@@ -6,18 +6,11 @@
 
 /**
  * @file
- * @brief Hexagon MMU management via the H2 hypervisor page table interface.
+ * @brief Hexagon runtime memory mappings
  *
- * The boot-time reset handler already identity-maps all of SRAM, RAM and
- * the MMIO window (hvm_event_vectors.S:_setup_page_table), and mmu.c's
- * kernel linear map replaces that table early in boot with one covering
- * the same ranges. With CONFIG_KERNEL_DIRECT_MAP every arch_mem_map()
- * request resolves virt == phys and is already covered, so
- * arch_mem_map() only changes the permissions of llext heap pages and
- * arch_mem_unmap() has nothing to do. Building a second table here
- * previously left vmclrmap() invalidating TLB state for a range whose
- * only mapping lived in that unused table, corrupting unrelated
- * translations.
+ * mmu.c maps the kernel image, the console and HVM 1:1 at boot. With
+ * CONFIG_KERNEL_DIRECT_MAP, arch_mem_map() only changes the permissions
+ * of llext heap pages and arch_mem_unmap() has nothing to do.
  */
 
 #include <zephyr/kernel.h>
