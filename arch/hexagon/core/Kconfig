@@ -65,6 +65,14 @@ config HEXAGON_MMU
 	  The kernel and each memory domain get an HVM page table with 4KB
 	  pages over KERNEL_VM, which holds the image and runtime mappings.
 
+config HEXAGON_KERNEL_NON_IDENTITY_MAP
+	bool "Link the kernel away from its physical address"
+	depends on HEXAGON_MMU
+	help
+	  Link the kernel at KERNEL_VM_BASE instead of its zephyr,sram load
+	  address. Catches code handing virtual addresses to HVM or DMA
+	  masters instead of k_mem_phys_addr().
+
 config HEXAGON_H2_KERNEL_BASE
 	hex "H2 hypervisor kernel image base address"
 	depends on HEXAGON_MMU
