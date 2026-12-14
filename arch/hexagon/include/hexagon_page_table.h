@@ -28,8 +28,7 @@
 #define HEXAGON_BLOCK_PDE(base, perms, cache_attr)                                                 \
 	((base) | (perms) | ((cache_attr) << HVM_PTE_C_SHIFT) | __HVM_PDE_S_4MB)
 
-/* Console output runs at user tier during trap0 dispatch: U */
-#define HEXAGON_CONSOLE_BLOCK_PERMS (__HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_U | __HVM_PTE_SHARED)
+#define HEXAGON_CONSOLE_BLOCK_PERMS (__HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_SHARED)
 #define HEXAGON_HVM_BLOCK_PERMS     (__HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_X)
 
 #if DT_HAS_CHOSEN(zephyr_console)
