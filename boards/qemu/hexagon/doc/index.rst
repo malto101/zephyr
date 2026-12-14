@@ -53,6 +53,16 @@ The variant has the following restrictions:
   this delays timer interrupts, and timing tests can fail. HVM builds that keep idle
   VCPUs to their own interrupts do not have this problem.
 
+Kernel linked away from SRAM
+----------------------------
+
+The ``qemu_hexagon/qemu_hexagon_virt/nonidentity`` variant enables
+:kconfig:option:`CONFIG_HEXAGON_KERNEL_NON_IDENTITY_MAP`. The kernel is loaded in SRAM at
+0xa0000000 and linked at :kconfig:option:`CONFIG_KERNEL_VM_BASE`, 0xc0000000, as Linux on
+Hexagon is at ``PAGE_OFFSET``. The boot code maps the image at both addresses, then continues
+at the link address. A driver handing a buffer to the host or to a DMA master passes
+:c:func:`k_mem_phys_addr` of it.
+
 Known Problems or Limitations
 =============================
 

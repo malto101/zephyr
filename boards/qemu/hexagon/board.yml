@@ -6,3 +6,4 @@ board:
     - name: qemu_hexagon_virt
       variants:
         - name: smp
+        - name: nonidentity

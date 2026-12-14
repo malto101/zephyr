@@ -66,6 +66,23 @@ config HEXAGON_MMU
 	  pages over KERNEL_VM, which must hold the kernel image and every
 	  runtime mapping.
 
+config HEXAGON_KERNEL_NON_IDENTITY_MAP
+	bool "Link the kernel away from its physical address"
+	depends on HEXAGON_MMU
+	help
+	  Link the kernel at KERNEL_VM_BASE while it is loaded in zephyr,sram,
+	  as Linux does at PAGE_OFFSET. The boot code maps the image at both
+	  addresses and continues at the link address. KERNEL_VM_BASE must not
+	  overlap SRAM, and its distance from the SRAM base must be a multiple
+	  of 4MB.
+
+	  HVM walks page tables by physical address and takes every other
+	  address in the caller's virtual space. A driver handing a buffer to
+	  the host or to a DMA master passes k_mem_phys_addr() of it.
+
+config KERNEL_VM_BASE
+	default 0xc0000000 if HEXAGON_KERNEL_NON_IDENTITY_MAP
+
 config HEXAGON_H2_KERNEL_BASE
 	hex "H2 hypervisor kernel image base address"
 	depends on HEXAGON_MMU

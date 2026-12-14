@@ -43,6 +43,17 @@ BUILD_ASSERT(IS_ALIGNED(CONFIG_HEXAGON_H2_KERNEL_BASE, HEXAGON_MMU_L1_SIZE) &&
 BUILD_ASSERT(HEXAGON_HVM_END <= CONFIG_KERNEL_VM_BASE ||
 	     CONFIG_HEXAGON_H2_KERNEL_BASE >= CONFIG_KERNEL_VM_BASE + CONFIG_KERNEL_VM_SIZE,
 	     "HVM kernel window overlaps KERNEL_VM");
+BUILD_ASSERT(IS_ENABLED(CONFIG_HEXAGON_KERNEL_NON_IDENTITY_MAP) == (K_MEM_VIRT_OFFSET != 0),
+	     "KERNEL_VM_BASE differs from the SRAM base only with HEXAGON_KERNEL_NON_IDENTITY_MAP");
+/* The boot table maps the image in 4MB blocks at both addresses */
+BUILD_ASSERT(IS_ALIGNED(K_MEM_VIRT_OFFSET, HEXAGON_MMU_L1_SIZE),
+	     "KERNEL_VM_BASE must be 4MB-aligned to SRAM");
+BUILD_ASSERT(!IS_ENABLED(CONFIG_HEXAGON_KERNEL_NON_IDENTITY_MAP) ||
+		     (ROUND_UP(DT_CHOSEN_SRAM_ADDR + DT_CHOSEN_SRAM_SIZE, HEXAGON_MMU_L1_SIZE) <=
+		      CONFIG_KERNEL_VM_BASE) ||
+		     (ROUND_DOWN(DT_CHOSEN_SRAM_ADDR, HEXAGON_MMU_L1_SIZE) >=
+		      CONFIG_KERNEL_VM_BASE + CONFIG_KERNEL_VM_SIZE),
+	     "SRAM overlaps KERNEL_VM");
 
 uint32_t hexagon_kernel_l1[HEXAGON_MMU_PT_ENTRIES] __aligned(HEXAGON_MMU_PT_SIZE);
 
@@ -54,7 +65,7 @@ static uint32_t *hexagon_kernel_l2_entry(uintptr_t va)
 	return &hexagon_kernel_vm_l2[hexagon_kernel_vm_l2_index(va)][hexagon_l2_index(va)];
 }
 
-/* Map [start, end) 1:1, keeping pages already mapped by an earlier region */
+/* Map image pages [start, end), keeping pages already mapped by an earlier region */
 static void hexagon_kernel_map_pages(uintptr_t start, uintptr_t end, uint32_t perms)
 {
 	for (uintptr_t va = ROUND_DOWN(start, CONFIG_MMU_PAGE_SIZE); va < end;
@@ -62,7 +73,7 @@ static void hexagon_kernel_map_pages(uintptr_t start, uintptr_t end, uint32_t pe
 		uint32_t *pte = hexagon_kernel_l2_entry(va);
 
 		if (*pte == 0U) {
-			*pte = hexagon_pte_encode(va, perms, __HEXAGON_C_WB_L2);
+			*pte = hexagon_pte_encode(K_MEM_PHYS_ADDR(va), perms, __HEXAGON_C_WB_L2);
 		}
 	}
 }
@@ -112,8 +123,7 @@ static int hexagon_kernel_map_init(void)
 					 __HEXAGON_C_WB_L2);
 	}
 
-	if (hexagon_vm_newmap(hexagon_kernel_l1, VM_TRANS_TYPE_TABLE, VM_TLB_INVALIDATE_TRUE) !=
-	    0) {
+	if (hexagon_table_newmap(hexagon_kernel_l1, VM_TLB_INVALIDATE_TRUE) != 0) {
 		k_panic();
 	}
 

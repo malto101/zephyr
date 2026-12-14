@@ -24,6 +24,7 @@
 #include <zephyr/linker/sections.h>
 #include <hexagon_vm.h>
 #include <zephyr/devicetree.h>
+#include <zephyr/kernel/mm.h>
 
 GTEXT(__start)
 GTEXT(__reset_handler)
@@ -70,13 +71,20 @@ SECTION_FUNC(reset, __start)
 	jump #_interrupt_handler
 
 
-/* Main reset handler */
+/*
+ * Main reset handler.
+ *
+ * HVM starts the guest at the physical load address with VA == PA, so
+ * until _virt_entry the kernel's link addresses are converted with
+ * K_MEM_PHYS_ADDR(). They differ only with
+ * CONFIG_HEXAGON_KERNEL_NON_IDENTITY_MAP.
+ */
 SECTION_FUNC(TEXT, __reset_handler)
 	/*
 	 * Set the guest event vector base via the HVM vmsetvec call.
 	 * Under H2, trap1 is handled by the hypervisor which sets GEVB.
 	 */
-	r0 = ##__start
+	r0 = ##K_MEM_PHYS_ADDR(__start)
 	trap1(#HEXAGON_VM_vmsetvec)
 
 	/*
@@ -86,7 +94,7 @@ SECTION_FUNC(TEXT, __reset_handler)
 	 * to the boot-VM's stack which is outside the guest's fence
 	 * range.
 	 */
-	r29 = ##_interrupt_stack_end
+	r29 = ##K_MEM_PHYS_ADDR(_interrupt_stack_end)
 
 	/* Clear frame pointer */
 	r30 = #0
@@ -106,8 +114,8 @@ SECTION_FUNC(TEXT, __reset_handler)
 	 * zero it first, then write the PDE entries and call vmnewmap.
 	 * This runs under the initial linear mapping provided by H2.
 	 */
-	r0 = ##__bss_start
-	r1 = ##__bss_end
+	r0 = ##K_MEM_PHYS_ADDR(__bss_start)
+	r1 = ##K_MEM_PHYS_ADDR(__bss_end)
 	r2 = #0
 
 	/* BSS clear using word stores (BSS end is ALIGN(4)) */
@@ -127,6 +135,17 @@ _bss_done:
 #ifdef CONFIG_MMU
 	/* MMU mappings setup -- must follow BSS init (page table is in BSS) */
 	call ##_setup_page_table
+#endif
+
+#ifdef CONFIG_HEXAGON_KERNEL_NON_IDENTITY_MAP
+	/* Continue at the link address */
+	r0 = ##_virt_entry
+	jumpr r0
+
+_virt_entry:
+	r29 = ##_interrupt_stack_end
+	r0 = ##__start
+	trap1(#HEXAGON_VM_vmsetvec)
 #endif
 
 	/* Jump to C initialization */
@@ -202,8 +221,9 @@ SECTION_FUNC(TEXT, _setup_page_table)
 	 *
 	 * r5 = page table base address (kept across the function)
 	 * r6 = number of 4MB PDE entries to fill
+	 * r7 = first 4MB block of the image, physical
 	 */
-	r5 = ##_hexagon_page_table
+	r5 = ##K_MEM_PHYS_ADDR(_hexagon_page_table)
 
 	{
 		r1 = ##_image_ram_end
@@ -216,39 +236,31 @@ SECTION_FUNC(TEXT, _setup_page_table)
 	r1 = add(r1, r3)
 	r6 = lsr(r1, #22)         /* number of 4MB pages */
 
-	r1 = ##__start
+	r7 = ##K_MEM_PHYS_ADDR(__start)
 	r2.h = #0xffc0             /* 4MB alignment mask */
 	r2.l = #0x0000
-	r1 = and(r1, r2)
-	r2 = lsr(r1, #22)
-	r2 = asl(r2, #2)          /* PDE byte offset */
-	r0 = add(r5, r2)
+	r7 = and(r7, r2)
 
 	/*
 	 * U is set unconditionally: this is the only mapping code, data
 	 * and stacks ever get, so it must already be usable from user
 	 * mode -- there is no separate supervisor-only region to split.
 	 */
-	r2 = #(__HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_X | __HVM_PTE_U)
+	r8 = #(__HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_X | __HVM_PTE_U)
 	r3 = #(__HEXAGON_C_WB_L2 << 6)
-	r2 = or(r2, r3)
-	r2 = or(r2, #__HVM_PDE_S_4MB)
+	r8 = or(r8, r3)
+	r8 = or(r8, #__HVM_PDE_S_4MB)
+	r8 = add(r7, r8)          /* first image PDE */
 
-	r1 = add(r1, r2)
-	r2.h = #0x0040
-	r2.l = #0x0000
+	r0 = add(r7, ##K_MEM_VIRT_OFFSET)
+	call #_map_image_blocks
 
-	p0 = cmp.gt(r6, #0)
-	if (!p0) jump #_page_table_done
+#ifdef CONFIG_HEXAGON_KERNEL_NON_IDENTITY_MAP
+	/* Also 1:1 until __reset_handler jumps to the link address */
+	r0 = r7
+	call #_map_image_blocks
+#endif
 
-	loop0(_pte_loop, r6)
-_pte_loop:
-	{
-		memw(r0++#4) = r1
-		r1 = add(r1, r2)
-	} :endloop0
-
-_page_table_done:
 #if DT_HAS_CHOSEN(zephyr_console)
 	/* Map the chosen console device. The shared bit bypasses H2's
 	 * guestmap translation so the guest physical address is used
@@ -292,6 +304,26 @@ _page_table_done:
 	if (!p0) jump #_mmu_error
 
 	deallocframe
+	jumpr r31
+
+/* Write r6 4MB PDEs from r8 for the image blocks at VA r0 */
+_map_image_blocks:
+	r0 = lsr(r0, #22)
+	r0 = addasl(r5, r0, #2)   /* PDE address */
+	r1 = r8
+	r2.h = #0x0040
+	r2.l = #0x0000
+
+	p0 = cmp.gt(r6, #0)
+	if (!p0) jumpr r31
+
+	loop0(_pte_loop, r6)
+_pte_loop:
+	{
+		memw(r0++#4) = r1
+		r1 = add(r1, r2)
+	} :endloop0
+
 	jumpr r31
 
 	.section .bss.page_table, "aw", @nobits
