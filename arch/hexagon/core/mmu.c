@@ -15,11 +15,10 @@
  *   Text              1   1   0   1   4KB
  *   Rodata            1   1   0   0   4KB
  *   Image RAM         0   1   1   0   4KB
- *   Console device    1   1   1   0   4MB
+ *   Console device    0   1   1   0   4MB
  *   HVM kernel image  0   1   1   1   4MB
  *
  * Guest mode enforces R/W/X and ignores U, user mode also needs U.
- * Console output runs at user tier during trap0 dispatch.
  * The rest of KERNEL_VM is left to hexagon_kernel_map(), which also maps
  * devices 1:1 outside it with HEXAGON_MMU_DEVICE_MAP_DIRECT.
  *
