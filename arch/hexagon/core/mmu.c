@@ -14,17 +14,19 @@
  *                     U   R   W   X   Granule
  *   Text              1   1   0   1   4KB
  *   Rodata            1   1   0   0   4KB
- *   Image RAM         0   1   1   0   4KB, up to the next 4MB boundary
+ *   Image RAM         0   1   1   0   4KB
  *   Console device    1   1   1   0   4MB
  *   HVM kernel image  0   1   1   1   4MB
  *
  * Guest mode enforces R/W/X and ignores U, user mode also needs U.
  * Console output runs at user tier during trap0 dispatch.
+ * The rest of KERNEL_VM is left to arch_mem_map().
  */
 
 #include <zephyr/kernel.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/init.h>
+#include <zephyr/kernel/mm.h>
 #include <zephyr/linker/linker-defs.h>
 #include <hexagon_vm.h>
 #include <hexagon_mmu.h>
@@ -63,9 +65,6 @@ BUILD_ASSERT(HEXAGON_OUTSIDE_KERNEL_VM(HEXAGON_CONSOLE_BLOCK_BASE, HEXAGON_MMU_L
 	     "console 4MB block overlaps KERNEL_VM");
 #endif
 
-extern char __llext_heap_region_start[];
-extern char __llext_heap_region_end[];
-
 uint32_t hexagon_kernel_l1[HEXAGON_MMU_L1_ENTRIES] __aligned(HEXAGON_MMU_L1_TABLE_SIZE);
 
 static hexagon_kernel_vm_l2_t hexagon_kernel_vm_l2 __aligned(HEXAGON_MMU_L2_TABLE_SIZE);
@@ -95,9 +94,7 @@ static int hexagon_kernel_map_init(void)
 				 __HVM_PTE_R | __HVM_PTE_X | __HVM_PTE_U);
 	hexagon_kernel_map_pages((uintptr_t)__rodata_region_start, (uintptr_t)__rodata_region_end,
 				 __HVM_PTE_R | __HVM_PTE_U);
-	hexagon_kernel_map_pages((uintptr_t)_image_ram_start,
-				 MIN(ROUND_UP((uintptr_t)_image_ram_end, HEXAGON_MMU_L1_SIZE),
-				     HEXAGON_KERNEL_VM_END),
+	hexagon_kernel_map_pages((uintptr_t)_image_ram_start, (uintptr_t)_image_ram_end,
 				 __HVM_PTE_R | __HVM_PTE_W);
 
 #if DT_HAS_CHOSEN(zephyr_console)
@@ -128,25 +125,47 @@ void hexagon_kernel_table_copy(struct hexagon_domain_table *table)
 	hexagon_kernel_vm_link(table->l1, table->l2);
 }
 
-/* The linker places the llext heap unless LLEXT_CUSTOM_HEAP_PLACEMENT */
-static bool hexagon_in_llext_heap(uintptr_t addr, size_t size)
+/* Write PTEs over KERNEL_VM, the PPN advancing per page unless first_pte is 0 */
+static void hexagon_kernel_ptes_write(uintptr_t va, size_t size, uint32_t first_pte)
 {
-	return IS_ENABLED(CONFIG_LLEXT) && !IS_ENABLED(CONFIG_LLEXT_CUSTOM_HEAP_PLACEMENT) &&
-	       hexagon_range_within(addr, size, (uintptr_t)__llext_heap_region_start,
-				    (uintptr_t)__llext_heap_region_end -
-					    (uintptr_t)__llext_heap_region_start);
-}
+	bool changed = false;
 
-int hexagon_mmu_set_perms(uintptr_t addr, size_t size, uint32_t flags)
-{
-	uint32_t perms = __HVM_PTE_R;
+	__ASSERT(IS_ALIGNED(va, CONFIG_MMU_PAGE_SIZE) && IS_ALIGNED(size, CONFIG_MMU_PAGE_SIZE),
+		 "unaligned range %#lx+%#zx", va, size);
+	__ASSERT(hexagon_range_within(va, size, HEXAGON_KERNEL_VM_START, HEXAGON_KERNEL_VM_SIZE),
+		 "range %#lx+%#zx leaves KERNEL_VM", va, size);
 
-	if (!hexagon_in_llext_heap(addr, size)) {
-		return ((flags & K_MEM_PERM_EXEC) != 0U) ? -ENOTSUP : 0;
+	for (size_t offset = 0U; offset < size; offset += CONFIG_MMU_PAGE_SIZE) {
+		uint32_t *pte = hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, va + offset);
+
+		changed = changed || (*pte != 0U);
+		*pte = (first_pte == 0U) ? 0U : (first_pte + (uint32_t)offset);
 	}
 
-	__ASSERT(IS_ALIGNED(addr, CONFIG_MMU_PAGE_SIZE) && IS_ALIGNED(size, CONFIG_MMU_PAGE_SIZE),
-		 "unaligned range %#lx+%#zx", addr, size);
+	if (IS_ENABLED(CONFIG_USERSPACE)) {
+		hexagon_domains_sync(va, size);
+	} else if (changed) {
+		hexagon_tlb_flush(va, size);
+	} else {
+		/* Nothing was mapped, nothing to flush */
+	}
+}
+
+/* Outside KERNEL_VM only the console and HVM boot blocks exist, mapped 1:1 */
+static bool hexagon_kernel_blocks_cover(uintptr_t va, size_t size)
+{
+#if DT_HAS_CHOSEN(zephyr_console)
+	if (hexagon_range_within(va, size, HEXAGON_CONSOLE_BLOCK_BASE, HEXAGON_MMU_L1_SIZE)) {
+		return true;
+	}
+#endif
+
+	return hexagon_range_within(va, size, HEXAGON_HVM_BASE, HEXAGON_HVM_SIZE);
+}
+
+static uint32_t hexagon_pte_perms_from_flags(uint32_t flags)
+{
+	uint32_t perms = __HVM_PTE_R;
 
 	if ((flags & K_MEM_PERM_RW) != 0U) {
 		perms |= __HVM_PTE_W;
@@ -154,17 +173,71 @@ int hexagon_mmu_set_perms(uintptr_t addr, size_t size, uint32_t flags)
 	if ((flags & K_MEM_PERM_EXEC) != 0U) {
 		perms |= __HVM_PTE_X;
 	}
-
-	for (size_t offset = 0U; offset < size; offset += CONFIG_MMU_PAGE_SIZE) {
-		uint32_t *pte = hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, addr + offset);
-
-		*pte = (*pte & ~HEXAGON_PTE_PERM_MASK) | perms;
+	if ((flags & K_MEM_PERM_USER) != 0U) {
+		perms |= __HVM_PTE_U;
 	}
 
-	if (IS_ENABLED(CONFIG_USERSPACE)) {
-		hexagon_domains_sync(addr, size);
-	} else {
-		hexagon_tlb_flush(addr, size);
+	return perms;
+}
+
+static uint32_t hexagon_cache_attr_from_flags(uint32_t flags)
+{
+	uint32_t cache_attr;
+
+	switch (flags & K_MEM_CACHE_MASK) {
+	case K_MEM_CACHE_NONE:
+		cache_attr = __HEXAGON_C_DEV;
+		break;
+	case K_MEM_CACHE_WT:
+		cache_attr = __HEXAGON_C_WT_L2;
+		break;
+	default:
+		cache_attr = __HEXAGON_C_WB_L2;
+		break;
+	}
+
+	return cache_attr;
+}
+
+int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t flags)
+{
+	__ASSERT(IS_ALIGNED(pa, CONFIG_MMU_PAGE_SIZE), "unaligned physical address %#lx", pa);
+
+	if (!hexagon_in_kernel_vm(va)) {
+		return ((va == pa) && hexagon_kernel_blocks_cover(va, size)) ? 0 : -EINVAL;
+	}
+
+	hexagon_kernel_ptes_write(va, size,
+				  hexagon_pte_encode(pa, hexagon_pte_perms_from_flags(flags),
+						     hexagon_cache_attr_from_flags(flags)));
+
+	return 0;
+}
+
+int hexagon_kernel_unmap(uintptr_t va, size_t size)
+{
+	if (!hexagon_in_kernel_vm(va)) {
+		return hexagon_kernel_blocks_cover(va, size) ? 0 : -EINVAL;
+	}
+
+	hexagon_kernel_ptes_write(va, size, 0U);
+
+	return 0;
+}
+
+int hexagon_kernel_phys_get(uintptr_t va, uintptr_t *pa)
+{
+	uint32_t pde = hexagon_kernel_l1[hexagon_l1_index(va)];
+	uint32_t pte = hexagon_kernel_pte_get(va);
+	uintptr_t offset_mask = (hexagon_pde_to_l2(pde) != NULL) ? (CONFIG_MMU_PAGE_SIZE - 1U)
+								 : (HEXAGON_MMU_L1_SIZE - 1U);
+
+	if (pte == 0U) {
+		return -EFAULT;
+	}
+
+	if (pa != NULL) {
+		*pa = ((uintptr_t)pte & ~offset_mask) | (va & offset_mask);
 	}
 
 	return 0;

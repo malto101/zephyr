@@ -8,48 +8,41 @@
  * @file
  * @brief Hexagon runtime memory mappings
  *
- * mmu.c maps the kernel image, the console and HVM 1:1 at boot. With
- * CONFIG_KERNEL_DIRECT_MAP, arch_mem_map() only changes the permissions
- * of llext heap pages and arch_mem_unmap() has nothing to do.
+ * mmu.c maps the kernel image, the console and HVM 1:1 at boot.
+ * arch_mem_map() and arch_mem_unmap() edit the KERNEL_VM pages. Outside
+ * KERNEL_VM they only accept 1:1 requests within the console and HVM
+ * blocks, which stay as mapped at boot.
  */
 
 #include <zephyr/kernel.h>
-#include <zephyr/sys/__assert.h>
 #include <hexagon_mmu.h>
-
-#ifdef CONFIG_MMU
 
 int arch_mem_map(void *virt, uintptr_t phys, size_t size, uint32_t flags)
 {
-	__ASSERT((uintptr_t)virt == phys,
-		 "hexagon requires CONFIG_KERNEL_DIRECT_MAP (virt %p != phys 0x%lx)",
-		 virt, phys);
-
-	if ((uintptr_t)virt != phys) {
-		return -EINVAL;
+	if (!IS_ENABLED(CONFIG_MMU)) {
+		return -ENOTSUP;
 	}
 
-	return hexagon_mmu_set_perms(phys, size, flags);
+	return hexagon_kernel_map((uintptr_t)virt, phys, size, flags);
 }
 
 int arch_mem_unmap(void *addr, size_t size)
 {
-	ARG_UNUSED(addr);
-	ARG_UNUSED(size);
+	if (!IS_ENABLED(CONFIG_MMU)) {
+		return -ENOTSUP;
+	}
 
-	return 0;
+	return hexagon_kernel_unmap((uintptr_t)addr, size);
 }
 
 int arch_page_phys_get(void *virt, uintptr_t *phys)
 {
-	if (phys != NULL) {
-		*phys = (uintptr_t)virt;
+	if (!IS_ENABLED(CONFIG_MMU)) {
+		return -ENOTSUP;
 	}
 
-	return 0;
+	return hexagon_kernel_phys_get((uintptr_t)virt, phys);
 }
-
-#endif /* CONFIG_MMU */
 
 #include <hexagon_vm.h>
 
