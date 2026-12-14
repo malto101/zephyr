@@ -93,6 +93,29 @@ config HEXAGON_H2_KERNEL_SIZE
 	  Size of the H2 kernel image window at HEXAGON_H2_KERNEL_BASE. Must
 	  be a non-zero multiple of 4MB.
 
+config HEXAGON_MMU_DEVICE_L2_TABLES
+	int "L2 tables for device mappings"
+	depends on HEXAGON_MMU
+	range 0 256
+	default 2
+	help
+	  Number of L2 tables for 1:1 mappings outside KERNEL_VM, such as
+	  device_map() of MMIO registers. Each takes 4KB and maps the 4KB
+	  pages of one 4MB slot, shared by every device in that slot. A
+	  mapping covering a whole free 4MB slot takes a 4MB block instead.
+
+config HEXAGON_MMU_DEVICE_BLOCK_FALLBACK
+	bool "Map a 4MB block once no device L2 table is left"
+	depends on HEXAGON_MMU
+	default y
+	help
+	  Map a 4MB slot that a device mapping only partly covers with one
+	  4MB block once all HEXAGON_MMU_DEVICE_L2_TABLES are used, instead
+	  of failing with -ENOMEM. The block also maps the rest of the slot,
+	  for the kernel only, with the same attributes. With
+	  HEXAGON_MMU_DEVICE_L2_TABLES set to 0, every device takes blocks
+	  and no table memory.
+
 config HEXAGON_MAX_MEM_DOMAINS
 	int "Maximum number of memory domains"
 	depends on HEXAGON_MMU && USERSPACE

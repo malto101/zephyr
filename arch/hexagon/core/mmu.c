@@ -20,7 +20,8 @@
  *
  * Guest mode enforces R/W/X and ignores U, user mode also needs U.
  * Console output runs at user tier during trap0 dispatch.
- * The rest of KERNEL_VM is left to hexagon_kernel_map().
+ * The rest of KERNEL_VM is left to hexagon_kernel_map(), which also maps
+ * devices 1:1 outside it.
  *
  * Each memory domain gets a copy of this table with private L2 tables
  * for KERNEL_VM, where its partitions and the user stack of its running
@@ -355,18 +356,33 @@ static void hexagon_domain_refresh_stack(struct k_mem_domain *domain, const stru
 			       HEXAGON_NO_PARTITION);
 }
 
-/* Propagate a change of kernel PTEs in [start, start + size) */
+/*
+ * Propagate a change of kernel translations in [start, start + size),
+ * which lies in KERNEL_VM or entirely outside it. Outside KERNEL_VM,
+ * domains share the kernel's L1 entries and device L2 tables.
+ */
 static void hexagon_kernel_ptes_changed(uintptr_t start, size_t size)
 {
 	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
+	uint32_t first = hexagon_l1_index(start);
+	uint32_t last = hexagon_l1_index(start + size - 1U);
 
 	hexagon_table_invalidate(NULL, &hexagon_mmu_cpu_get()->kernel_l1_stale, start, size);
 
 	for (uint32_t i = 0U; i < CONFIG_HEXAGON_MAX_MEM_DOMAINS; i++) {
-		if (hexagon_domain_table_owner[i] != NULL) {
-			hexagon_domain_refresh(hexagon_domain_table_owner[i], start, size,
-					       HEXAGON_NO_PARTITION);
+		struct k_mem_domain *domain = hexagon_domain_table_owner[i];
+
+		if (domain == NULL) {
+			continue;
 		}
+		if (hexagon_in_kernel_vm(start)) {
+			hexagon_domain_refresh(domain, start, size, HEXAGON_NO_PARTITION);
+			continue;
+		}
+		for (uint32_t j = first; j <= last; j++) {
+			domain->arch.table->l1[j] = hexagon_kernel_l1[j];
+		}
+		hexagon_table_invalidate(domain, &domain->arch.stale, start, size);
 	}
 	k_spin_unlock(&z_mem_domain_lock, key);
 }
@@ -561,18 +577,6 @@ static void hexagon_kernel_ptes_write(uintptr_t va, size_t size, uint32_t first_
 	}
 }
 
-/* Outside KERNEL_VM only the console and HVM boot blocks exist, mapped 1:1 */
-static bool hexagon_kernel_blocks_cover(uintptr_t va, size_t size)
-{
-#if DT_HAS_CHOSEN(zephyr_console)
-	if (hexagon_range_within(va, size, HEXAGON_CONSOLE_BLOCK_BASE, HEXAGON_MMU_L1_SIZE)) {
-		return true;
-	}
-#endif
-
-	return hexagon_range_within(va, size, HEXAGON_HVM_BASE, HEXAGON_HVM_SIZE);
-}
-
 static uint32_t hexagon_pte_perms_from_flags(uint32_t flags)
 {
 	uint32_t perms = __HVM_PTE_R;
@@ -609,22 +613,152 @@ static uint32_t hexagon_cache_attr_from_flags(uint32_t flags)
 	return cache_attr;
 }
 
+/* Permission and cache bits of a PTE or block PDE */
+#define HEXAGON_PTE_ATTR_MASK (HEXAGON_PTE_PERM_MASK | (HVM_PTE_C_MASK << HVM_PTE_C_SHIFT))
+
+#if CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES > 0
+static uint32_t hexagon_device_l2[CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES][HEXAGON_MMU_L2_ENTRIES]
+	__aligned(HEXAGON_MMU_L2_TABLE_SIZE);
+#endif
+static uint32_t hexagon_device_l2_used;
+
+/* A free device L2 table, NULL once all are used */
+static uint32_t *hexagon_device_l2_alloc(void)
+{
+#if CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES > 0
+	if (hexagon_device_l2_used < CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES) {
+		hexagon_device_l2_used++;
+		return hexagon_device_l2[hexagon_device_l2_used - 1U];
+	}
+#endif
+	return NULL;
+}
+
 /*
- * KERNEL_VM pages take any frame. Outside KERNEL_VM, a 1:1 range within a
- * boot block is left as mapped at boot. Alignment and a range crossing the
- * end of KERNEL_VM are checked by assertions only.
+ * Checked before mapping anything, so that a failed call maps nothing: a
+ * slot already mapped by a block must have the requested attributes, and
+ * without HEXAGON_MMU_DEVICE_BLOCK_FALLBACK every free slot the range
+ * only partly covers needs a free device L2 table.
+ */
+static int hexagon_device_map_check(uintptr_t va, uint64_t end, uint32_t attrs)
+{
+	uint32_t needed = 0U;
+
+	for (uint64_t slot = ROUND_DOWN(va, HEXAGON_MMU_L1_SIZE); slot < end;
+	     slot += HEXAGON_MMU_L1_SIZE) {
+		uint32_t pde = hexagon_kernel_l1[hexagon_l1_index((uintptr_t)slot)];
+
+		if (pde == HVM_PDE_S_INVALID) {
+			if ((slot < va) || ((slot + HEXAGON_MMU_L1_SIZE) > end)) {
+				needed++;
+			}
+		} else if ((hexagon_pde_to_l2(pde) == NULL) &&
+			   ((pde & HEXAGON_PTE_ATTR_MASK) != attrs)) {
+			return -ENOTSUP;
+		}
+	}
+
+	if (!IS_ENABLED(CONFIG_HEXAGON_MMU_DEVICE_BLOCK_FALLBACK) &&
+	    (needed > (CONFIG_HEXAGON_MMU_DEVICE_L2_TABLES - hexagon_device_l2_used))) {
+		return -ENOMEM;
+	}
+
+	return 0;
+}
+
+/*
+ * Map [va, va + size) 1:1 outside KERNEL_VM. A free 4MB slot the range
+ * covers takes a block, any other free slot a device L2 table of 4KB
+ * pages, or a block once none is left. Slots already mapped by a block,
+ * at boot or by an earlier call, keep it.
+ */
+static int hexagon_device_map(uintptr_t va, size_t size, uint32_t perms, uint32_t cache_attr)
+{
+	uint64_t end = (uint64_t)va + size;
+	int ret;
+
+	if (end > BIT64(32)) {
+		return -EINVAL;
+	}
+	ret = hexagon_device_map_check(va, end, hexagon_pte_encode(0U, perms, cache_attr));
+	if (ret != 0) {
+		return ret;
+	}
+
+	for (uint64_t slot = ROUND_DOWN(va, HEXAGON_MMU_L1_SIZE); slot < end;
+	     slot += HEXAGON_MMU_L1_SIZE) {
+		uint32_t *pde = &hexagon_kernel_l1[hexagon_l1_index((uintptr_t)slot)];
+		uint32_t *l2 = hexagon_pde_to_l2(*pde);
+		uint64_t page = MAX(slot, (uint64_t)va);
+		uint64_t slot_end = MIN(slot + HEXAGON_MMU_L1_SIZE, end);
+
+		if (*pde == HVM_PDE_S_INVALID) {
+			bool whole = (page == slot) && (slot_end == (slot + HEXAGON_MMU_L1_SIZE));
+
+			l2 = whole ? NULL : hexagon_device_l2_alloc();
+			*pde = (l2 == NULL) ? HEXAGON_BLOCK_PDE((uint32_t)slot, perms, cache_attr)
+					    : hexagon_l2_to_pde(l2);
+		}
+		for (; (l2 != NULL) && (page < slot_end); page += CONFIG_MMU_PAGE_SIZE) {
+			l2[hexagon_l2_index((uintptr_t)page)] =
+				hexagon_pte_encode((uintptr_t)page, perms, cache_attr);
+		}
+	}
+
+	hexagon_kernel_ptes_changed(va, size);
+
+	return 0;
+}
+
+/* Clear the 4KB pages of [va, va + size) outside KERNEL_VM, blocks stay mapped */
+static int hexagon_device_unmap(uintptr_t va, size_t size)
+{
+	uint64_t end = (uint64_t)va + size;
+
+	if (end > BIT64(32)) {
+		return -EINVAL;
+	}
+	for (uint64_t slot = ROUND_DOWN(va, HEXAGON_MMU_L1_SIZE); slot < end;
+	     slot += HEXAGON_MMU_L1_SIZE) {
+		if (hexagon_kernel_l1[hexagon_l1_index((uintptr_t)slot)] == HVM_PDE_S_INVALID) {
+			return -EINVAL;
+		}
+	}
+
+	for (uint64_t page = va; page < end; page += CONFIG_MMU_PAGE_SIZE) {
+		uint32_t *l2 =
+			hexagon_pde_to_l2(hexagon_kernel_l1[hexagon_l1_index((uintptr_t)page)]);
+
+		if (l2 != NULL) {
+			l2[hexagon_l2_index((uintptr_t)page)] = 0U;
+		}
+	}
+
+	hexagon_kernel_ptes_changed(va, size);
+
+	return 0;
+}
+
+/*
+ * KERNEL_VM pages take any frame, the rest of the address space only 1:1
+ * mappings. Alignment is checked by assertions only, as is a range
+ * starting in KERNEL_VM and crossing its end.
  */
 int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t flags)
 {
+	uint32_t perms = hexagon_pte_perms_from_flags(flags);
+	uint32_t cache_attr = hexagon_cache_attr_from_flags(flags);
+
 	__ASSERT(IS_ALIGNED(pa, CONFIG_MMU_PAGE_SIZE), "unaligned physical address %#lx", pa);
 
 	if (!hexagon_in_kernel_vm(va)) {
-		return ((va == pa) && hexagon_kernel_blocks_cover(va, size)) ? 0 : -EINVAL;
+		if ((va != pa) || !HEXAGON_OUTSIDE_KERNEL_VM(va, size)) {
+			return -EINVAL;
+		}
+		return hexagon_device_map(va, size, perms, cache_attr);
 	}
 
-	hexagon_kernel_ptes_write(va, size,
-				  hexagon_pte_encode(pa, hexagon_pte_perms_from_flags(flags),
-						     hexagon_cache_attr_from_flags(flags)));
+	hexagon_kernel_ptes_write(va, size, hexagon_pte_encode(pa, perms, cache_attr));
 
 	return 0;
 }
@@ -632,7 +766,10 @@ int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t flags)
 int hexagon_kernel_unmap(uintptr_t va, size_t size)
 {
 	if (!hexagon_in_kernel_vm(va)) {
-		return hexagon_kernel_blocks_cover(va, size) ? 0 : -EINVAL;
+		if (!HEXAGON_OUTSIDE_KERNEL_VM(va, size)) {
+			return -EINVAL;
+		}
+		return hexagon_device_unmap(va, size);
 	}
 
 	hexagon_kernel_ptes_write(va, size, 0U);
