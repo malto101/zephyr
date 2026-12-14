@@ -22,6 +22,7 @@
 #define HEXAGON_MMU_L1_SIZE    BIT(HEXAGON_MMU_L1_SHIFT)
 #define HEXAGON_MMU_L1_ENTRIES BIT(32U - HEXAGON_MMU_L1_SHIFT)
 #define HEXAGON_MMU_L2_ENTRIES BIT(HEXAGON_MMU_L1_SHIFT - HEXAGON_MMU_PAGE_SHIFT)
+#define HEXAGON_MMU_PDE_SIZE   4U
 
 /* 4MB block entry */
 #define HEXAGON_BLOCK_PDE(base, perms, cache_attr)                                                 \
@@ -33,6 +34,8 @@
 
 #if DT_HAS_CHOSEN(zephyr_console)
 #define HEXAGON_CONSOLE_BLOCK_BASE (HVM_CONSOLE_BASE & ~(HEXAGON_MMU_L1_SIZE - 1U))
+#define HEXAGON_CONSOLE_PDE_OFFSET                                                                 \
+	((HVM_CONSOLE_BASE >> HEXAGON_MMU_L1_SHIFT) * HEXAGON_MMU_PDE_SIZE)
 #endif
 
 #ifndef _ASMLANGUAGE
@@ -40,6 +43,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <zephyr/kernel/mm.h>
 #include <zephyr/sys/__assert.h>
 #include <zephyr/sys/barrier.h>
 
@@ -101,12 +105,13 @@ static inline uint32_t *hexagon_pde_to_l2(uint32_t pde)
 		return NULL;
 	}
 
-	return (uint32_t *)(uintptr_t)(pde & HEXAGON_PTE_ADDR_MASK);
+	return (uint32_t *)K_MEM_VIRT_ADDR((uintptr_t)(pde & HEXAGON_PTE_ADDR_MASK));
 }
 
+/* Tables are in the kernel image, HVM walks them by physical address */
 static inline uint32_t hexagon_l2_to_pde(const uint32_t *l2)
 {
-	return (uint32_t)(uintptr_t)l2 | __HVM_PDE_S_4KB;
+	return (uint32_t)K_MEM_PHYS_ADDR((uintptr_t)l2) | __HVM_PDE_S_4KB;
 }
 
 /* Point the KERNEL_VM entries of l1 at l2 */
@@ -120,7 +125,8 @@ static inline void hexagon_kernel_vm_link(uint32_t *l1, hexagon_kernel_vm_l2_t l
 /* Install the table at l1 */
 static inline int32_t hexagon_page_table_newmap(uint32_t *l1, uint32_t tlb_flush_flag)
 {
-	return hexagon_vm_newmap(l1, VM_TRANS_TYPE_TABLE, tlb_flush_flag);
+	return hexagon_vm_newmap((void *)K_MEM_PHYS_ADDR((uintptr_t)l1), VM_TRANS_TYPE_TABLE,
+				 tlb_flush_flag);
 }
 
 /* Flush the installed table's translations of [va, va + size) */
