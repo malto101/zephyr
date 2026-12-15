@@ -25,6 +25,11 @@
  * Each memory domain gets a copy of this L1 table. Its KERNEL_VM slots
  * share the kernel's L2 tables until a partition or user stack needs a
  * private copy.
+ *
+ * With MEM_DOMAIN_ISOLATED_STACKS a domain table maps only the stack of
+ * the thread last switched in, otherwise the stacks of all its user
+ * threads. HVM keys ASIDs on the table, so vmclrmap() on any CPU drops a
+ * table's translations on all of them.
  */
 
 #include <zephyr/kernel.h>
@@ -201,21 +206,21 @@ static void hexagon_stat_release(uint32_t *used)
 	}
 }
 
-BUILD_ASSERT(!IS_ENABLED(CONFIG_SMP),
-	     "Hexagon maps one user stack per domain table: SMP is not supported");
+BUILD_ASSERT(!IS_ENABLED(CONFIG_SMP) || !IS_ENABLED(CONFIG_MEM_DOMAIN_ISOLATED_STACKS),
+	     "one stack per domain table cannot serve threads on several CPUs");
 
-/*
- * Installed table, per CPU. SMP userspace would need a domain table per
- * CPU and cross-CPU flushes, as vmclrmap() only drops the caller's ASID.
- */
 struct hexagon_mmu_cpu {
 	/* Domain whose table is installed, NULL for hexagon_kernel_l1 */
 	struct k_mem_domain *installed;
-	/* hexagon_kernel_l1 lost translations while not installed */
-	bool kernel_l1_stale;
 };
 
 static struct hexagon_mmu_cpu hexagon_mmu_cpus[CONFIG_MP_MAX_NUM_CPUS];
+
+/* hexagon_kernel_l1 lost translations while installed nowhere */
+static bool hexagon_kernel_l1_stale;
+
+/* CPUs asked to drop a domain table being released */
+static atomic_t hexagon_evict_req;
 
 static struct hexagon_domain_table hexagon_domain_tables[CONFIG_HEXAGON_MAX_MEM_DOMAINS]
 	__aligned(HEXAGON_MMU_L1_TABLE_SIZE);
@@ -261,23 +266,87 @@ static void hexagon_kernel_table_install(void)
 	struct hexagon_mmu_cpu *cpu = hexagon_mmu_cpu_get();
 
 	if (cpu->installed != NULL) {
-		hexagon_table_install(hexagon_kernel_l1, &cpu->kernel_l1_stale);
+		hexagon_table_install(hexagon_kernel_l1, &hexagon_kernel_l1_stale);
 		cpu->installed = NULL;
 	}
 }
 
+static uint32_t *hexagon_domain_l1(const struct k_mem_domain *domain)
+{
+	return (domain == NULL) ? hexagon_kernel_l1 : domain->arch.table->l1;
+}
+
+/* CPUs other than this one with the table of domain installed */
+static uint32_t hexagon_installed_elsewhere(const struct k_mem_domain *domain)
+{
+	uint32_t self = arch_curr_cpu()->id;
+	uint32_t mask = 0U;
+
+	for (uint32_t i = 0U; i < arch_num_cpus(); i++) {
+		if ((i != self) && (hexagon_mmu_cpus[i].installed == domain)) {
+			mask |= BIT(i);
+		}
+	}
+
+	return mask;
+}
+
 /*
  * Drop translations of [va, va + size) from the table of domain, NULL for
- * hexagon_kernel_l1: now if it is installed, else on its next install.
+ * hexagon_kernel_l1: now if it is installed anywhere, else on its next install.
  */
 static void hexagon_table_invalidate(const struct k_mem_domain *domain, bool *stale, uintptr_t va,
 				     size_t size)
 {
-	if (hexagon_mmu_cpu_get()->installed == domain) {
+	struct hexagon_mmu_cpu *cpu = hexagon_mmu_cpu_get();
+
+	if (cpu->installed == domain) {
 		hexagon_tlb_flush(va, size);
+	} else if (IS_ENABLED(CONFIG_SMP) && (hexagon_installed_elsewhere(domain) != 0U)) {
+		/* Borrow the table's ASID to flush it */
+		if (hexagon_page_table_newmap(hexagon_domain_l1(domain),
+					      VM_TLB_INVALIDATE_FALSE) != 0) {
+			k_panic();
+		}
+		hexagon_tlb_flush(va, size);
+		if (hexagon_page_table_newmap(hexagon_domain_l1(cpu->installed),
+					      VM_TLB_INVALIDATE_FALSE) != 0) {
+			k_panic();
+		}
 	} else {
 		*stale = true;
 	}
+}
+
+void hexagon_mmu_evict_poll(void)
+{
+	atomic_val_t self = (atomic_val_t)BIT(arch_curr_cpu()->id);
+
+	if ((atomic_get(&hexagon_evict_req) & self) != 0) {
+		hexagon_kernel_table_install();
+		(void)atomic_and(&hexagon_evict_req, ~self);
+	}
+}
+
+/* Make the other CPUs leave the table of domain, which is being released */
+static void hexagon_domain_evict(const struct k_mem_domain *domain)
+{
+#ifdef CONFIG_SMP
+	atomic_val_t mask = (atomic_val_t)hexagon_installed_elsewhere(domain);
+
+	if (mask == 0) {
+		return;
+	}
+
+	/* They poll in the IPI and while spinning on z_mem_domain_lock */
+	(void)atomic_or(&hexagon_evict_req, mask);
+	arch_sched_directed_ipi((uint32_t)mask);
+	while ((atomic_get(&hexagon_evict_req) & mask) != 0) {
+		arch_spin_relax();
+	}
+#else
+	ARG_UNUSED(domain);
+#endif
 }
 
 static uint32_t hexagon_perms_to_pte(uint32_t perms)
@@ -320,13 +389,32 @@ static uint32_t hexagon_pte_to_perms(uint32_t pte)
 	return perms;
 }
 
-static bool hexagon_thread_stack_contains(const struct k_thread *thread, uintptr_t va)
+static bool hexagon_stack_overlaps(const struct k_thread *thread, uintptr_t start, uintptr_t end)
 {
-	uintptr_t start = ROUND_DOWN(thread->stack_info.start, CONFIG_MMU_PAGE_SIZE);
-	uintptr_t end =
-		ROUND_UP(thread->stack_info.start + thread->stack_info.size, CONFIG_MMU_PAGE_SIZE);
+	return (ROUND_DOWN(thread->stack_info.start, CONFIG_MMU_PAGE_SIZE) < end) &&
+	       (ROUND_UP(thread->stack_info.start + thread->stack_info.size,
+			 CONFIG_MMU_PAGE_SIZE) > start);
+}
 
-	return (va >= start) && (va < end);
+/* Whether a stack the domain table maps U covers part of [start, end) */
+static bool hexagon_domain_stack_overlaps(struct k_mem_domain *domain,
+					  const struct k_thread *owner, uintptr_t start,
+					  uintptr_t end)
+{
+	struct k_thread *thread;
+
+	if (IS_ENABLED(CONFIG_MEM_DOMAIN_ISOLATED_STACKS)) {
+		return (owner != NULL) && hexagon_stack_overlaps(owner, start, end);
+	}
+
+	SYS_DLIST_FOR_EACH_CONTAINER(&domain->thread_mem_domain_list, thread,
+				     mem_domain_info.thread_mem_domain_node) {
+		if ((thread->arch.priv_level != 0U) && hexagon_stack_overlaps(thread, start, end)) {
+			return true;
+		}
+	}
+
+	return false;
 }
 
 /* Whether domain has a private L2 table for the KERNEL_VM slot of va */
@@ -364,10 +452,10 @@ static uint32_t *hexagon_domain_l2_get(struct k_mem_domain *domain, uintptr_t va
 }
 
 /*
- * PTE of va while owner runs in user mode: its stack, else a partition
+ * PTE of va while owner runs in user mode: a mapped stack, else a partition
  * other than skip_id, else the kernel's. Keeps the kernel frame and cache bits.
  */
-static uint32_t hexagon_domain_pte_build(const struct k_mem_domain *domain,
+static uint32_t hexagon_domain_pte_build(struct k_mem_domain *domain,
 					 const struct k_thread *owner, uintptr_t va,
 					 uint32_t skip_id)
 {
@@ -379,7 +467,7 @@ static uint32_t hexagon_domain_pte_build(const struct k_mem_domain *domain,
 		return pte;
 	}
 
-	if ((owner != NULL) && hexagon_thread_stack_contains(owner, va)) {
+	if (hexagon_domain_stack_overlaps(domain, owner, va, va + CONFIG_MMU_PAGE_SIZE)) {
 		return frame | __HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_U;
 	}
 
@@ -399,13 +487,11 @@ static uint32_t hexagon_domain_pte_build(const struct k_mem_domain *domain,
 	return pte;
 }
 
-/* Whether a partition other than skip_id or owner's stack covers part of [start, end) */
-static bool hexagon_domain_overlaps(const struct k_mem_domain *domain, const struct k_thread *owner,
+/* Whether a partition other than skip_id or a mapped stack covers part of [start, end) */
+static bool hexagon_domain_overlaps(struct k_mem_domain *domain, const struct k_thread *owner,
 				    uintptr_t start, uintptr_t end, uint32_t skip_id)
 {
-	if ((owner != NULL) && (ROUND_DOWN(owner->stack_info.start, CONFIG_MMU_PAGE_SIZE) < end) &&
-	    (ROUND_UP(owner->stack_info.start + owner->stack_info.size, CONFIG_MMU_PAGE_SIZE) >
-	     start)) {
+	if (hexagon_domain_stack_overlaps(domain, owner, start, end)) {
 		return true;
 	}
 
@@ -491,8 +577,7 @@ static void hexagon_kernel_ptes_changed(uintptr_t start, size_t size, bool flush
 	uint32_t last = hexagon_l1_index(start + size - 1U);
 
 	if (flush) {
-		hexagon_table_invalidate(NULL, &hexagon_mmu_cpu_get()->kernel_l1_stale, start,
-					 size);
+		hexagon_table_invalidate(NULL, &hexagon_kernel_l1_stale, start, size);
 	}
 
 	for (uint32_t i = 0U; i < CONFIG_HEXAGON_MAX_MEM_DOMAINS; i++) {
@@ -575,6 +660,7 @@ void hexagon_mmu_domain_deinit(struct k_mem_domain *domain)
 	if (hexagon_mmu_cpu_get()->installed == domain) {
 		hexagon_kernel_table_install();
 	}
+	hexagon_domain_evict(domain);
 	for (uint32_t i = 0U; i < CONFIG_HEXAGON_MAX_MEM_DOMAINS; i++) {
 		if (hexagon_domain_table_owner[i] == domain) {
 			hexagon_domain_table_owner[i] = NULL;
@@ -619,6 +705,10 @@ int hexagon_mmu_thread_add(struct k_thread *thread)
 		}
 	}
 
+	if (!IS_ENABLED(CONFIG_MEM_DOMAIN_ISOLATED_STACKS)) {
+		hexagon_domain_refresh_stack(domain, thread);
+	}
+
 	return 0;
 }
 
@@ -627,10 +717,27 @@ void hexagon_mmu_thread_remove(struct k_thread *thread)
 {
 	struct k_mem_domain *domain = thread->mem_domain_info.mem_domain;
 
-	if ((domain != NULL) && (domain->arch.stack_owner == thread)) {
+	if (domain == NULL) {
+		return;
+	}
+
+	if (!IS_ENABLED(CONFIG_MEM_DOMAIN_ISOLATED_STACKS)) {
+		hexagon_domain_refresh_stack(domain, thread);
+	} else if (domain->arch.stack_owner == thread) {
 		domain->arch.stack_owner = NULL;
 		hexagon_domain_refresh_stack(domain, thread);
+	} else {
+		/* Not mapped */
 	}
+
+#ifdef CONFIG_SMP
+	/* Switch it to its new domain now, its stack is gone from this one */
+	for (uint32_t i = 0U; i < arch_num_cpus(); i++) {
+		if ((i != arch_curr_cpu()->id) && (_kernel.cpus[i].current == thread)) {
+			arch_sched_directed_ipi(BIT(i));
+		}
+	}
+#endif
 }
 
 /*
@@ -645,12 +752,17 @@ void hexagon_mmu_switch(struct k_thread *thread)
 	k_spinlock_key_t key;
 
 	if (thread == NULL) {
-		hexagon_kernel_table_install();
+		if (cpu->installed != NULL) {
+			key = k_spin_lock(&z_mem_domain_lock);
+			hexagon_kernel_table_install();
+			k_spin_unlock(&z_mem_domain_lock, key);
+		}
 		return;
 	}
 
 	domain = thread->mem_domain_info.mem_domain;
-	if ((cpu->installed == domain) && (domain->arch.stack_owner == thread)) {
+	if ((cpu->installed == domain) && (!IS_ENABLED(CONFIG_MEM_DOMAIN_ISOLATED_STACKS) ||
+					   (domain->arch.stack_owner == thread))) {
 		return;
 	}
 
@@ -661,7 +773,7 @@ void hexagon_mmu_switch(struct k_thread *thread)
 	}
 
 	old_owner = domain->arch.stack_owner;
-	if (old_owner != thread) {
+	if (IS_ENABLED(CONFIG_MEM_DOMAIN_ISOLATED_STACKS) && (old_owner != thread)) {
 		domain->arch.stack_owner = thread;
 		if (old_owner != NULL) {
 			hexagon_domain_refresh_stack(domain, old_owner);
@@ -677,18 +789,29 @@ void hexagon_mmu_switch(struct k_thread *thread)
  */
 uint32_t hexagon_mmu_user_perms(const struct k_thread *thread, uintptr_t va, uintptr_t *end)
 {
-	const struct k_mem_domain *domain = thread->mem_domain_info.mem_domain;
+	struct k_mem_domain *domain = thread->mem_domain_info.mem_domain;
 	uint32_t pte;
 
 	*end = ROUND_DOWN(va, CONFIG_MMU_PAGE_SIZE) + CONFIG_MMU_PAGE_SIZE;
 
-	if (domain->arch.stack_owner == thread) {
+	if (!IS_ENABLED(CONFIG_MEM_DOMAIN_ISOLATED_STACKS) || (domain->arch.stack_owner == thread)) {
 		pte = hexagon_table_pte_get(domain->arch.table->l1, va);
 	} else {
 		pte = hexagon_domain_pte_build(domain, thread, va, HEXAGON_NO_PARTITION);
 	}
 
 	return (pte == 0U) ? 0U : hexagon_pte_to_perms(pte);
+}
+
+/* Fault from user mode taken before this CPU switched to the thread's new domain */
+bool hexagon_mmu_fault_is_stale(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
+	bool stale = hexagon_mmu_cpu_get()->installed != _current->mem_domain_info.mem_domain;
+
+	k_spin_unlock(&z_mem_domain_lock, key);
+
+	return stale;
 }
 
 #else

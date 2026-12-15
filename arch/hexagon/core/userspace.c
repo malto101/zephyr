@@ -245,8 +245,10 @@ void arch_user_mode_enter(k_thread_entry_t user_entry, void *p1, void *p2, void 
 	/*
 	 * Record the drop to user mode so z_hexagon_user_mode_sync() keeps
 	 * re-deriving _hexagon_user_mode_active as 1 on every later event
-	 * exit, even one unrelated to this thread.
+	 * exit, even one unrelated to this thread. Interrupts stay off until
+	 * vmrte, so no switch sees it before the stack is mapped.
 	 */
+	(void)arch_irq_lock();
 	thread->arch.priv_level = 1;
 
 	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
@@ -269,10 +271,8 @@ void arch_user_mode_enter(k_thread_entry_t user_entry, void *p1, void *p2, void 
 #ifdef CONFIG_HW_STACK_PROTECTION
 	/*
 	 * Once this thread's FRAMELIMIT is priv_stack's, a switch away and
-	 * back would load it while SP is still on this stack; keep
-	 * interrupts off until vmrte, which re-enables them from GSR.IE.
+	 * back would load it while SP is still on this stack.
 	 */
-	(void)arch_irq_lock();
 	z_hexagon_stack_protect_user_enter(thread);
 #endif
 

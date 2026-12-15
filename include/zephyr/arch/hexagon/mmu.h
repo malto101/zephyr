@@ -51,7 +51,8 @@ struct hexagon_domain_table;
  * @brief Architecture-specific memory domain data.
  *
  * Page table from a static pool, mapping the partitions and the user
- * stack of stack_owner. stale: lost translations while not installed.
+ * stacks. stack_owner: thread whose stack is mapped, with
+ * MEM_DOMAIN_ISOLATED_STACKS. stale: lost translations while not installed.
  */
 struct arch_mem_domain {
 	struct hexagon_domain_table *table;

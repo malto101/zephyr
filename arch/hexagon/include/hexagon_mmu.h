@@ -122,4 +122,12 @@ uint32_t hexagon_mmu_user_perms(const struct k_thread *thread, uintptr_t va, uin
 
 #endif /* CONFIG_USERSPACE */
 
+/* Provided with USERSPACE, declared for IS_ENABLED() callers */
+
+/* Whether a fault from user mode came before a pending domain switch */
+bool hexagon_mmu_fault_is_stale(void);
+
+/* Leave a domain table another CPU is releasing. Called with interrupts locked */
+void hexagon_mmu_evict_poll(void);
+
 #endif /* ZEPHYR_ARCH_HEXAGON_INCLUDE_HEXAGON_MMU_H_ */
