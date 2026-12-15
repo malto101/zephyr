@@ -36,6 +36,7 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/init.h>
 #include <zephyr/kernel/mm.h>
+#include <zephyr/kernel/mm/demand_paging.h>
 #include <zephyr/linker/linker-defs.h>
 #include <zephyr/arch/hexagon/mmu.h>
 #include <kernel_internal.h>
@@ -1163,17 +1164,28 @@ enum arch_page_location arch_page_location_get(void *addr, uintptr_t *location)
 					     : ARCH_PAGE_LOCATION_PAGED_IN;
 }
 
-/* HVM has no accessed bit, every resident page counts as accessed */
+BUILD_ASSERT(sizeof(atomic_t) == sizeof(uint32_t));
+
+/* Replace *ptep by new_pte unless it changed from pte */
+static inline bool hexagon_pte_cas(uint32_t *ptep, uint32_t pte, uint32_t new_pte)
+{
+	return atomic_cas((atomic_t *)ptep, (atomic_val_t)pte, (atomic_val_t)new_pte);
+}
+
+/*
+ * HVM has no accessed bit. With HEXAGON_MMU_ACCESSED, old pages count as not
+ * accessed, else every resident page does.
+ */
 uintptr_t arch_page_info_get(void *addr, uintptr_t *phys, bool clear_accessed)
 {
+	uint32_t *ptep;
 	uint32_t pte;
-
-	ARG_UNUSED(clear_accessed);
 
 	if (!hexagon_in_kernel_vm((uintptr_t)addr)) {
 		return ARCH_DATA_PAGE_NOT_MAPPED;
 	}
-	pte = *hexagon_kernel_vm_pte_get(addr);
+	ptep = hexagon_kernel_vm_pte_get(addr);
+	pte = *ptep;
 	if (pte == 0U) {
 		return ARCH_DATA_PAGE_NOT_MAPPED;
 	}
@@ -1182,6 +1194,17 @@ uintptr_t arch_page_info_get(void *addr, uintptr_t *phys, bool clear_accessed)
 	}
 	if (hexagon_pte_is_paged_out(pte)) {
 		return 0U;
+	}
+	if (hexagon_pte_is_old(pte)) {
+		pte = hexagon_pte_young(pte);
+		return ARCH_DATA_PAGE_LOADED |
+		       (((pte & __HVM_PTE_W) != 0U) ? ARCH_DATA_PAGE_DIRTY : 0U);
+	}
+
+	/* Losing the race to a fault leaves the page accessed, which it is */
+	if (IS_ENABLED(CONFIG_HEXAGON_MMU_ACCESSED) && clear_accessed &&
+	    hexagon_pte_cas(ptep, pte, hexagon_pte_old(pte))) {
+		hexagon_kernel_ptes_changed((uintptr_t)addr, CONFIG_MMU_PAGE_SIZE, true);
 	}
 
 	return ARCH_DATA_PAGE_LOADED | ARCH_DATA_PAGE_ACCESSED |
@@ -1228,16 +1251,41 @@ static bool hexagon_page_in_fault(uintptr_t va, bool irqs_enabled)
 	return ok;
 }
 
-/* Mark a clean page dirty */
+/* Make an old page young */
+static void hexagon_page_young(uintptr_t va)
+{
+	uint32_t *ptep = hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, va);
+	uint32_t pte = *ptep;
+
+	/* HVM caches no misses, old PTEs need no flush */
+	if (hexagon_pte_is_old(pte) && hexagon_pte_cas(ptep, pte, hexagon_pte_young(pte))) {
+		hexagon_kernel_ptes_changed(va, CONFIG_MMU_PAGE_SIZE, false);
+		k_mem_paging_eviction_accessed(pte & HEXAGON_PTE_ADDR_MASK);
+	}
+}
+
+/* Mark a clean or old page dirty */
 static void hexagon_page_dirty(uintptr_t va)
 {
 	k_spinlock_key_t key = k_spin_lock(&z_mm_lock);
-	uint32_t pte = *hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, va);
+	uint32_t *ptep = hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, va);
+	uint32_t pte;
+	uint32_t dirty;
 
-	/* Unless evicted meanwhile */
-	if (!hexagon_pte_is_paged_out(pte) && ((pte & HEXAGON_PTE_SW_CLEAN) != 0U)) {
-		hexagon_kernel_ptes_write(va, CONFIG_MMU_PAGE_SIZE,
-					  (pte | __HVM_PTE_W) & ~HEXAGON_PTE_SW_CLEAN);
+	/* Unless evicted meanwhile; the CAS loses only to clear_accessed */
+	do {
+		pte = *ptep;
+		dirty = hexagon_pte_full(pte);
+		if (hexagon_pte_is_paged_out(pte) || (dirty == pte)) {
+			break;
+		}
+	} while (!hexagon_pte_cas(ptep, pte, dirty));
+
+	if (!hexagon_pte_is_paged_out(pte) && (dirty != pte)) {
+		hexagon_kernel_ptes_changed(va, CONFIG_MMU_PAGE_SIZE, true);
+		k_spin_unlock(&z_mm_lock, key);
+		k_mem_paging_eviction_accessed(pte & HEXAGON_PTE_ADDR_MASK);
+		return;
 	}
 	k_spin_unlock(&z_mm_lock, key);
 }
@@ -1262,8 +1310,13 @@ bool hexagon_mmu_page_fault(uintptr_t va, uint32_t cause, bool user, bool irqs_e
 		if ((full & HEXAGON_PTE_RWX) == 0U) {
 			return false;
 		}
+		pte = *hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, page);
+		if (hexagon_pte_is_old(pte)) {
+			hexagon_page_young(page);
+			return true;
+		}
 		/* Paged in by another CPU, a domain copy can lag behind */
-		if (!hexagon_pte_is_paged_out(*hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, page))) {
+		if (!hexagon_pte_is_paged_out(pte)) {
 			return true;
 		}
 		return hexagon_page_in_fault(page, irqs_enabled);
