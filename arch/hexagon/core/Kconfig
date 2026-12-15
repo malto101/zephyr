@@ -58,7 +58,6 @@ if CPU_HAS_MMU
 config HEXAGON_MMU
 	bool "Hexagon MMU Support"
 	select MMU
-	select KERNEL_DIRECT_MAP
 	select SRAM_REGION_PERMISSIONS
 	help
 	  Enable memory management unit support for the Hexagon architecture.
@@ -96,6 +95,101 @@ config HEXAGON_H2_KERNEL_SIZE
 	help
 	  Size of the H2 kernel image window at HEXAGON_H2_KERNEL_BASE. Must
 	  be a non-zero multiple of 4MB.
+
+choice HEXAGON_MMU_DEVICE_MAP
+	prompt "Device mapping"
+	depends on HEXAGON_MMU
+	default HEXAGON_MMU_DEVICE_MAP_DIRECT
+	help
+	  Where device_map() puts MMIO registers. Keep the default unless
+	  every driver uses DEVICE_MMIO.
+
+config HEXAGON_MMU_DEVICE_MAP_DIRECT
+	bool "At the physical address"
+	select KERNEL_DIRECT_MAP
+	help
+	  device_map() maps MMIO registers 1:1 outside KERNEL_VM, so their
+	  addresses match the devicetree. Each 4MB slot holding devices
+	  takes a device L2 table or a 4MB block.
+
+	  Works with drivers that use devicetree addresses directly.
+
+config HEXAGON_MMU_DEVICE_MAP_VIRT
+	bool "In KERNEL_VM"
+	help
+	  device_map() maps MMIO registers at free KERNEL_VM addresses, in
+	  the existing L2 tables, so no extra table memory. Drivers must use
+	  the DEVICE_MMIO API.
+
+	  Pick it to save the device L2 tables when all drivers in the
+	  build use DEVICE_MMIO.
+
+endchoice
+
+config HEXAGON_MMU_DEVICE_L2_TABLES
+	int "L2 tables for device mappings"
+	depends on HEXAGON_MMU_DEVICE_MAP_DIRECT
+	range 0 256
+	default 2
+	help
+	  Number of L2 tables for 1:1 mappings outside KERNEL_VM, such as
+	  device_map() of MMIO registers. Each maps one 4MB slot, shared by
+	  every device in it. A mapping covering a whole free slot takes a
+	  4MB block instead.
+
+	  One per 4MB slot that holds mapped devices is enough. Set it to 0,
+	  with HEXAGON_MMU_DEVICE_BLOCK_FALLBACK, to map devices with 4MB
+	  blocks only and save the table memory.
+
+choice HEXAGON_MMU_DEVICE_PAGE
+	prompt "Page size of device L2 tables"
+	depends on HEXAGON_MMU_DEVICE_MAP_DIRECT
+	default HEXAGON_MMU_DEVICE_PAGE_4KB
+	help
+	  Larger pages shrink device L2 tables. The rest of a partly covered
+	  page is mapped kernel-only, so devices sharing a page need the same
+	  attributes, else device_map() fails with -ENOTSUP.
+
+	  4KB fits most cases. Go larger only to save memory when devices are
+	  spread over many slots and neighbors share cache attributes.
+
+config HEXAGON_MMU_DEVICE_PAGE_4KB
+	bool "4KB pages, 4KB tables"
+
+config HEXAGON_MMU_DEVICE_PAGE_16KB
+	bool "16KB pages, 1KB tables"
+
+config HEXAGON_MMU_DEVICE_PAGE_64KB
+	bool "64KB pages, 256 byte tables"
+
+config HEXAGON_MMU_DEVICE_PAGE_256KB
+	bool "256KB pages, 64 byte tables"
+
+config HEXAGON_MMU_DEVICE_PAGE_1MB
+	bool "1MB pages, 16 byte tables"
+
+endchoice
+
+config HEXAGON_MMU_DEVICE_PAGE_SHIFT
+	int
+	depends on HEXAGON_MMU_DEVICE_MAP_DIRECT
+	default 14 if HEXAGON_MMU_DEVICE_PAGE_16KB
+	default 16 if HEXAGON_MMU_DEVICE_PAGE_64KB
+	default 18 if HEXAGON_MMU_DEVICE_PAGE_256KB
+	default 20 if HEXAGON_MMU_DEVICE_PAGE_1MB
+	default 12
+
+config HEXAGON_MMU_DEVICE_BLOCK_FALLBACK
+	bool "Map a 4MB block once no device L2 table is left"
+	depends on HEXAGON_MMU_DEVICE_MAP_DIRECT
+	default y
+	help
+	  Map a partly covered slot with a 4MB block once the device L2
+	  tables run out, instead of failing with -ENOMEM. The rest of the
+	  slot is mapped kernel-only. With 0 tables, devices only use blocks.
+
+	  Turn it off if a failing device_map() is better than the kernel
+	  also reaching whatever else lives in that 4MB.
 
 config HEXAGON_MAX_MEM_DOMAINS
 	int "Maximum number of memory domains"
