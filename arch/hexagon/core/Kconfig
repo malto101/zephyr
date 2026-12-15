@@ -126,7 +126,8 @@ config HEXAGON_MMU_DEVICE_L2_TABLES
 	  every device in it. A mapping covering a whole free slot takes a
 	  4MB block instead.
 
-	  One per 4MB slot that holds mapped devices is enough. Set it to 0,
+	  One per 4MB slot that holds mapped devices is enough, raise it if
+	  HEXAGON_MMU_TABLE_STATS shows fallback blocks. Set it to 0,
 	  with HEXAGON_MMU_DEVICE_BLOCK_FALLBACK, to map devices with 4MB
 	  blocks only and save the table memory.
 
@@ -204,6 +205,14 @@ config HEXAGON_MMU_DOMAIN_L2_TABLES
 
 	  Each domain needs one per 4MB slot its partitions and user stacks
 	  touch. Raise it if adding a partition or a thread to a domain fails
-	  with -ENOMEM.
+	  with -ENOMEM. HEXAGON_MMU_TABLE_STATS shows the peak.
+
+config HEXAGON_MMU_TABLE_STATS
+	bool "Page table statistics"
+	depends on HEXAGON_MMU
+	help
+	  Track page table pool usage, read with hexagon_mmu_table_stats_get().
+	  Useful to size HEXAGON_MAX_MEM_DOMAINS and the L2 table pools.
+	  Enable it while tuning those, it is not needed afterwards.
 
 endif # CPU_HAS_MMU
