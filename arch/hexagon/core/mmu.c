@@ -67,12 +67,24 @@ BUILD_ASSERT((CONFIG_HEXAGON_H2_KERNEL_BASE == DT_REG_ADDR(DT_NODELABEL(hvm_kern
 BUILD_ASSERT(HEXAGON_OUTSIDE_KERNEL_VM(HEXAGON_CONSOLE_BLOCK_BASE, HEXAGON_MMU_L1_SIZE),
 	     "console 4MB block overlaps KERNEL_VM");
 #endif
+BUILD_ASSERT(IS_ENABLED(CONFIG_HEXAGON_KERNEL_NON_IDENTITY_MAP) == (K_MEM_VIRT_OFFSET != 0),
+	     "KERNEL_VM_BASE differs from the SRAM base only with HEXAGON_KERNEL_NON_IDENTITY_MAP");
+/* The boot table maps the image in 4MB blocks at both addresses */
+BUILD_ASSERT(IS_ALIGNED(K_MEM_VIRT_OFFSET, HEXAGON_MMU_L1_SIZE),
+	     "KERNEL_VM_BASE must be 4MB-aligned to SRAM");
+#define HEXAGON_SRAM_BLOCKS_BASE ROUND_DOWN(DT_CHOSEN_SRAM_ADDR, HEXAGON_MMU_L1_SIZE)
+#define HEXAGON_SRAM_BLOCKS_END                                                                    \
+	ROUND_UP(DT_CHOSEN_SRAM_ADDR + DT_CHOSEN_SRAM_SIZE, HEXAGON_MMU_L1_SIZE)
+BUILD_ASSERT(!IS_ENABLED(CONFIG_HEXAGON_KERNEL_NON_IDENTITY_MAP) ||
+		     HEXAGON_OUTSIDE_KERNEL_VM(HEXAGON_SRAM_BLOCKS_BASE,
+					       HEXAGON_SRAM_BLOCKS_END - HEXAGON_SRAM_BLOCKS_BASE),
+	     "SRAM overlaps KERNEL_VM");
 
 static uint32_t hexagon_kernel_l1[HEXAGON_MMU_L1_ENTRIES] __aligned(HEXAGON_MMU_L1_TABLE_SIZE);
 
 static hexagon_kernel_vm_l2_t hexagon_kernel_vm_l2 __aligned(HEXAGON_MMU_L2_TABLE_SIZE);
 
-/* Map [start, end) 1:1, keeping pages already mapped by an earlier region */
+/* Pages an earlier region already mapped are kept */
 static void hexagon_kernel_map_pages(uintptr_t start, uintptr_t end, uint32_t perms)
 {
 	for (uintptr_t va = ROUND_DOWN(start, CONFIG_MMU_PAGE_SIZE); va < end;
@@ -80,7 +92,7 @@ static void hexagon_kernel_map_pages(uintptr_t start, uintptr_t end, uint32_t pe
 		uint32_t *pte = hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, va);
 
 		if (*pte == 0U) {
-			*pte = hexagon_pte_encode(va, perms, __HEXAGON_C_WB_L2);
+			*pte = hexagon_pte_encode(K_MEM_PHYS_ADDR(va), perms, __HEXAGON_C_WB_L2);
 		}
 	}
 }
