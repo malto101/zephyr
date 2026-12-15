@@ -130,4 +130,9 @@ bool hexagon_mmu_fault_is_stale(void);
 /* Leave a domain table another CPU is releasing. Called with interrupts locked */
 void hexagon_mmu_evict_poll(void);
 
+/* Provided with DEMAND_PAGING, declared for IS_ENABLED() callers */
+
+/* Resolve a fault at va. True if the faulting packet can run again */
+bool hexagon_mmu_page_fault(uintptr_t va, uint32_t cause, bool user, bool irqs_enabled);
+
 #endif /* ZEPHYR_ARCH_HEXAGON_INCLUDE_HEXAGON_MMU_H_ */

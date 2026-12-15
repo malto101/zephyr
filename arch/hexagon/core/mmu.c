@@ -460,7 +460,6 @@ static uint32_t hexagon_domain_pte_build(struct k_mem_domain *domain,
 					 uint32_t skip_id)
 {
 	uint32_t pte = hexagon_kernel_pte_get(va);
-	uint32_t frame = pte & ~HEXAGON_PTE_PERM_MASK;
 	uint32_t remaining = (uint32_t)domain->num_partitions;
 
 	if ((pte == 0U) || !hexagon_domain_slot_is_private(domain, va)) {
@@ -468,7 +467,7 @@ static uint32_t hexagon_domain_pte_build(struct k_mem_domain *domain,
 	}
 
 	if (hexagon_domain_stack_overlaps(domain, owner, va, va + CONFIG_MMU_PAGE_SIZE)) {
-		return frame | __HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_U;
+		return hexagon_pte_perms_set(pte, __HVM_PTE_R | __HVM_PTE_W | __HVM_PTE_U);
 	}
 
 	for (uint32_t i = 0U; (remaining > 0U) && (i < CONFIG_MAX_DOMAIN_PARTITIONS); i++) {
@@ -480,7 +479,8 @@ static uint32_t hexagon_domain_pte_build(struct k_mem_domain *domain,
 		remaining--;
 		if ((i != skip_id) && hexagon_partition_is_mappable(part) && (va >= part->start) &&
 		    ((va - part->start) < part->size)) {
-			return frame | hexagon_perms_to_pte(hexagon_partition_perms(part->attr));
+			return hexagon_pte_perms_set(
+				pte, hexagon_perms_to_pte(hexagon_partition_perms(part->attr)));
 		}
 	}
 
@@ -800,7 +800,7 @@ uint32_t hexagon_mmu_user_perms(const struct k_thread *thread, uintptr_t va, uin
 		pte = hexagon_domain_pte_build(domain, thread, va, HEXAGON_NO_PARTITION);
 	}
 
-	return (pte == 0U) ? 0U : hexagon_pte_to_perms(pte);
+	return (pte == 0U) ? 0U : hexagon_pte_to_perms(hexagon_pte_full(pte));
 }
 
 /* Fault from user mode taken before this CPU switched to the thread's new domain */
@@ -1063,6 +1063,14 @@ int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t flags)
 		return -EINVAL;
 	}
 
+	if (IS_ENABLED(CONFIG_DEMAND_PAGING) && ((flags & K_MEM_MAP_UNPAGED) != 0U)) {
+		/* pa is a backing store location */
+		uint32_t pte = hexagon_pte_encode(0U, perms, cache_attr);
+
+		hexagon_kernel_ptes_write(va, size, hexagon_pte_paged_out(pte, pa));
+		return 0;
+	}
+
 	hexagon_kernel_ptes_write(va, size, hexagon_pte_encode(pa, perms, cache_attr));
 
 	return 0;
@@ -1090,7 +1098,7 @@ int hexagon_kernel_phys_get(uintptr_t va, uintptr_t *pa)
 	uint32_t pte = hexagon_table_pte_get(hexagon_kernel_l1, va);
 	uintptr_t offset_mask = hexagon_pde_page_size(pde) - 1U;
 
-	if (pte == 0U) {
+	if ((pte == 0U) || hexagon_pte_is_paged_out(pte)) {
 		return -EFAULT;
 	}
 
@@ -1100,3 +1108,179 @@ int hexagon_kernel_phys_get(uintptr_t va, uintptr_t *pa)
 
 	return 0;
 }
+
+#ifdef CONFIG_DEMAND_PAGING
+
+/* Serializes dirtying a page with its eviction, defined in kernel/mmu.c */
+extern struct k_spinlock z_mm_lock;
+
+static inline uint32_t *hexagon_kernel_vm_pte_get(void *addr)
+{
+	return hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, (uintptr_t)addr);
+}
+
+void arch_mem_page_out(void *addr, uintptr_t location)
+{
+	uint32_t pte = hexagon_pte_full(*hexagon_kernel_vm_pte_get(addr));
+
+	hexagon_kernel_ptes_write((uintptr_t)addr, CONFIG_MMU_PAGE_SIZE,
+				  hexagon_pte_paged_out(pte, location));
+}
+
+void arch_mem_page_in(void *addr, uintptr_t phys)
+{
+	uint32_t pte = hexagon_pte_full(*hexagon_kernel_vm_pte_get(addr));
+
+	pte = ((uint32_t)phys & HEXAGON_PTE_ADDR_MASK) | (pte & ~HEXAGON_PTE_ADDR_MASK);
+	if ((pte & __HVM_PTE_W) != 0U) {
+		pte = (pte & ~__HVM_PTE_W) | HEXAGON_PTE_SW_CLEAN;
+	}
+	hexagon_kernel_ptes_write((uintptr_t)addr, CONFIG_MMU_PAGE_SIZE, pte);
+}
+
+void arch_mem_scratch(uintptr_t phys)
+{
+	hexagon_kernel_ptes_write((uintptr_t)K_MEM_SCRATCH_PAGE, CONFIG_MMU_PAGE_SIZE,
+				  hexagon_pte_encode(phys, __HVM_PTE_R | __HVM_PTE_W,
+						     __HEXAGON_C_WB_L2));
+}
+
+enum arch_page_location arch_page_location_get(void *addr, uintptr_t *location)
+{
+	uint32_t pte;
+
+	if (!hexagon_in_kernel_vm((uintptr_t)addr)) {
+		return ARCH_PAGE_LOCATION_BAD;
+	}
+	pte = *hexagon_kernel_vm_pte_get(addr);
+	if (pte == 0U) {
+		return ARCH_PAGE_LOCATION_BAD;
+	}
+
+	*location = pte & HEXAGON_PTE_ADDR_MASK;
+
+	return hexagon_pte_is_paged_out(pte) ? ARCH_PAGE_LOCATION_PAGED_OUT
+					     : ARCH_PAGE_LOCATION_PAGED_IN;
+}
+
+/* HVM has no accessed bit, every resident page counts as accessed */
+uintptr_t arch_page_info_get(void *addr, uintptr_t *phys, bool clear_accessed)
+{
+	uint32_t pte;
+
+	ARG_UNUSED(clear_accessed);
+
+	if (!hexagon_in_kernel_vm((uintptr_t)addr)) {
+		return ARCH_DATA_PAGE_NOT_MAPPED;
+	}
+	pte = *hexagon_kernel_vm_pte_get(addr);
+	if (pte == 0U) {
+		return ARCH_DATA_PAGE_NOT_MAPPED;
+	}
+	if (phys != NULL) {
+		*phys = pte & HEXAGON_PTE_ADDR_MASK;
+	}
+	if (hexagon_pte_is_paged_out(pte)) {
+		return 0U;
+	}
+
+	return ARCH_DATA_PAGE_LOADED | ARCH_DATA_PAGE_ACCESSED |
+	       (((pte & __HVM_PTE_W) != 0U) ? ARCH_DATA_PAGE_DIRTY : 0U);
+}
+
+/* PTE of va in the table HVM walked */
+static uint32_t hexagon_installed_pte_get(uintptr_t va)
+{
+#ifdef CONFIG_USERSPACE
+	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
+	const struct k_mem_domain *domain = hexagon_mmu_cpu_get()->installed;
+	uint32_t pte = (domain != NULL) ? hexagon_table_pte_get(domain->arch.table->l1, va)
+					: hexagon_kernel_pte_get(va);
+
+	k_spin_unlock(&z_mem_domain_lock, key);
+
+	return pte;
+#else
+	return hexagon_table_pte_get(hexagon_kernel_l1, va);
+#endif
+}
+
+static bool hexagon_page_in_fault(uintptr_t va, bool irqs_enabled)
+{
+	bool ok;
+#ifdef CONFIG_USERSPACE
+	uint8_t trap0_active = _current->arch.trap0_active;
+
+	/* An interrupt taken meanwhile must not resync user mode */
+	_current->arch.trap0_active = 1U;
+#endif
+
+	if (IS_ENABLED(CONFIG_DEMAND_PAGING_ALLOW_IRQ) && irqs_enabled) {
+		(void)hexagon_vm_setie(VM_INT_ENABLE);
+	}
+	ok = k_mem_page_fault((void *)va);
+	(void)hexagon_vm_setie(VM_INT_DISABLE);
+
+#ifdef CONFIG_USERSPACE
+	_current->arch.trap0_active = trap0_active;
+#endif
+
+	return ok;
+}
+
+/* Mark a clean page dirty */
+static void hexagon_page_dirty(uintptr_t va)
+{
+	k_spinlock_key_t key = k_spin_lock(&z_mm_lock);
+	uint32_t pte = *hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, va);
+
+	/* Unless evicted meanwhile */
+	if (!hexagon_pte_is_paged_out(pte) && ((pte & HEXAGON_PTE_SW_CLEAN) != 0U)) {
+		hexagon_kernel_ptes_write(va, CONFIG_MMU_PAGE_SIZE,
+					  (pte | __HVM_PTE_W) & ~HEXAGON_PTE_SW_CLEAN);
+	}
+	k_spin_unlock(&z_mm_lock, key);
+}
+
+bool hexagon_mmu_page_fault(uintptr_t va, uint32_t cause, bool user, bool irqs_enabled)
+{
+	uintptr_t page = ROUND_DOWN(va, CONFIG_MMU_PAGE_SIZE);
+	uint32_t pte;
+	uint32_t full;
+
+	if (!hexagon_in_kernel_vm(va)) {
+		return false;
+	}
+
+	pte = hexagon_installed_pte_get(va);
+	full = hexagon_pte_full(pte);
+	if ((pte == 0U) || (user && ((full & __HVM_PTE_U) == 0U))) {
+		return false;
+	}
+
+	if (cause == (uint32_t)HEXAGON_CAUSE_PAGE_FAULT) {
+		if ((full & HEXAGON_PTE_RWX) == 0U) {
+			return false;
+		}
+		/* Paged in by another CPU, a domain copy can lag behind */
+		if (!hexagon_pte_is_paged_out(*hexagon_kernel_vm_pte(hexagon_kernel_vm_l2, page))) {
+			return true;
+		}
+		return hexagon_page_in_fault(page, irqs_enabled);
+	}
+
+	if (cause == (uint32_t)HEXAGON_CAUSE_NO_WRITE) {
+		if ((full & __HVM_PTE_W) == 0U) {
+			return false;
+		}
+		/* W already set means another CPU dirtied it */
+		if ((pte & __HVM_PTE_W) == 0U) {
+			hexagon_page_dirty(page);
+		}
+		return true;
+	}
+
+	return false;
+}
+
+#endif /* CONFIG_DEMAND_PAGING */
