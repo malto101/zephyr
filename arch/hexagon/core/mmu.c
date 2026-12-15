@@ -173,8 +173,7 @@ static void hexagon_kernel_ptes_changed(uintptr_t start, size_t size, bool flush
 	}
 }
 
-/* first_pte 0 clears the range, else the PPN advances per page */
-static void hexagon_kernel_ptes_write(uintptr_t va, size_t size, uint32_t first_pte)
+void hexagon_kernel_ptes_write(uintptr_t va, size_t size, uint32_t first_pte)
 {
 	bool changed = false;
 
@@ -407,6 +406,14 @@ int hexagon_kernel_map(uintptr_t va, uintptr_t pa, size_t size, uint32_t flags)
 		return -EINVAL;
 	}
 
+	if (IS_ENABLED(CONFIG_DEMAND_PAGING) && ((flags & K_MEM_MAP_UNPAGED) != 0U)) {
+		/* pa is a backing store location */
+		uint32_t pte = hexagon_pte_encode(0U, perms, cache_attr);
+
+		hexagon_kernel_ptes_write(va, size, hexagon_pte_paged_out(pte, pa));
+		return 0;
+	}
+
 	hexagon_kernel_ptes_write(va, size, hexagon_pte_encode(pa, perms, cache_attr));
 
 	return 0;
@@ -434,7 +441,7 @@ int hexagon_kernel_phys_get(uintptr_t va, uintptr_t *pa)
 	uint32_t pte = hexagon_kernel_pte_get(va);
 	uintptr_t offset_mask = hexagon_pde_page_size(pde) - 1U;
 
-	if (pte == 0U) {
+	if ((pte == 0U) || hexagon_pte_is_paged_out(pte)) {
 		return -EFAULT;
 	}
 
