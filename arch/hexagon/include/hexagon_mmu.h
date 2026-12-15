@@ -96,14 +96,27 @@ int hexagon_mmu_domain_init(struct k_mem_domain *domain);
 /** @brief Release the translation of a domain with no threads left. */
 void hexagon_mmu_domain_deinit(struct k_mem_domain *domain);
 
-/** @brief Map a partition the core already recorded. */
-void hexagon_mmu_partition_add(struct k_mem_domain *domain, uint32_t partition_id);
+/**
+ * @brief Map a partition the core already recorded.
+ *
+ * On failure the core still keeps the partition, it stays unmapped until
+ * removed.
+ *
+ * @retval 0 Mapped.
+ * @retval -ENOMEM No L2 table left.
+ */
+int hexagon_mmu_partition_add(struct k_mem_domain *domain, uint32_t partition_id);
 
 /** @brief Unmap a partition, called before the core clears it. */
 void hexagon_mmu_partition_remove(struct k_mem_domain *domain, uint32_t partition_id);
 
-/** @brief Called when a user thread joins its domain or drops to user mode. */
-void hexagon_mmu_thread_add(struct k_thread *thread);
+/**
+ * @brief Called when a user thread joins its domain or drops to user mode.
+ *
+ * @retval 0 Done.
+ * @retval -ENOMEM No L2 table left.
+ */
+int hexagon_mmu_thread_add(struct k_thread *thread);
 
 /**
  * @brief Unmap the stack of a thread leaving its domain.

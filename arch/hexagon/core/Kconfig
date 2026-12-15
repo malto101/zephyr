@@ -198,7 +198,23 @@ config HEXAGON_MAX_MEM_DOMAINS
 	default 8
 	help
 	  Number of memory domains, k_mem_domain_default included, that can
-	  be initialized at once. Each one takes a page table of 4KB plus
-	  4KB per 4MB of KERNEL_VM.
+	  be initialized at once. Each one takes a 4KB page table.
+
+	  Set it to the most domains alive at the same time, counting
+	  k_mem_domain_default. k_mem_domain_init() fails with -ENOMEM past it.
+
+config HEXAGON_MMU_DOMAIN_L2_TABLES
+	int "L2 tables for memory domains"
+	depends on HEXAGON_MMU && USERSPACE
+	range 1 4096
+	default 16
+	help
+	  Number of 4KB L2 tables shared by all memory domains. A domain
+	  uses the kernel's L2 table for a 4MB slot of KERNEL_VM until a
+	  partition or user stack lands in it, then takes a private copy.
+
+	  Each domain needs one per 4MB slot its partitions and user stacks
+	  touch. Raise it if adding a partition or a thread to a domain fails
+	  with -ENOMEM.
 
 endif # CPU_HAS_MMU

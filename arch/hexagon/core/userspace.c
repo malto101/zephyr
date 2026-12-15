@@ -248,12 +248,22 @@ void arch_user_mode_enter(k_thread_entry_t user_entry, void *p1, void *p2, void 
 	 * exit, even one unrelated to this thread. Interrupts stay off until
 	 * vmrte, so no switch sees it before the stack is mapped.
 	 */
-	(void)arch_irq_lock();
+	unsigned int irq_key = arch_irq_lock();
 	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
 
 	thread->arch.priv_level = 1;
-	hexagon_mmu_thread_add(thread);
+	int ret = hexagon_mmu_thread_add(thread);
+
+	if (ret != 0) {
+		thread->arch.priv_level = 0;
+	}
 	k_spin_unlock(&z_mem_domain_lock, key);
+
+	if (ret != 0) {
+		arch_irq_unlock(irq_key);
+		LOG_ERR("no translation for the user stack: %d", ret);
+		k_oops();
+	}
 
 	/* Install the translation before dropping privilege */
 	z_hexagon_mem_domain_switch();
@@ -470,8 +480,7 @@ int arch_mem_domain_partition_add(struct k_mem_domain *domain, uint32_t partitio
 		return -EINVAL;
 	}
 
-	hexagon_mmu_partition_add(domain, partition_id);
-	return 0;
+	return hexagon_mmu_partition_add(domain, partition_id);
 }
 
 /* Called before the core clears partitions[partition_id] */
@@ -485,7 +494,7 @@ int arch_mem_domain_partition_remove(struct k_mem_domain *domain, uint32_t parti
 int arch_mem_domain_thread_add(struct k_thread *thread)
 {
 	if (thread->arch.priv_level != 0) {
-		hexagon_mmu_thread_add(thread);
+		return hexagon_mmu_thread_add(thread);
 	}
 	return 0;
 }
