@@ -163,6 +163,9 @@ struct _thread_arch {
 	 */
 	uint8_t trap0_active;
 
+	/* 1 while the thread's domain maps its stack for user mode */
+	uint8_t stack_mapped;
+
 	/* Entry point and arguments for a K_USER thread, saved by
 	 * arch_new_thread() and consumed by hexagon_user_thread_entry().
 	 */
