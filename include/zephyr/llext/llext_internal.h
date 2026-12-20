@@ -44,6 +44,19 @@ const void *llext_sect_addr(struct llext_loader *ldr, struct llext *ext, unsigne
 #define LLEXT_ET_DYN_IMAGE                                                                         \
 	(IS_ENABLED(CONFIG_LLEXT_TYPE_ELF_SHAREDLIB) && IS_ENABLED(CONFIG_ARCH_HAS_LLEXT_ET_DYN))
 
+/*
+ * ET_DYN files are loaded as one image. Architectures that can load them
+ * section by section do so with USERSPACE, pre-located or detached sections,
+ * which one image does not support.
+ */
+static inline bool llext_et_dyn_as_image(const struct llext_load_param *ldr_parm)
+{
+	return LLEXT_ET_DYN_IMAGE &&
+	       !(IS_ENABLED(CONFIG_ARCH_HAS_LLEXT_ET_DYN_SECTIONS) &&
+		 (IS_ENABLED(CONFIG_USERSPACE) || ldr_parm->pre_located ||
+		  ldr_parm->section_detached != NULL));
+}
+
 /* The ET_DYN image of ext is allocated. */
 static inline bool llext_has_et_dyn_image(const struct llext *ext)
 {
@@ -65,13 +78,12 @@ static inline void *llext_lookup_vma(const struct llext *ext, uintptr_t vma)
 	return (void *)(vma + llext_et_dyn_bias(ext));
 }
 
-/*
- * Without ET_DYN image support, ET_DYN files (Xtensa shared libraries) are
- * loaded section by section like ET_REL ones.
- */
-static inline bool llext_is_sectioned_et_dyn(const struct llext_loader *ldr)
+/* ext is an ET_DYN file loaded section by section like an ET_REL file */
+static inline bool llext_is_sectioned_et_dyn(const struct llext_loader *ldr,
+					     const struct llext *ext)
 {
-	return !IS_ENABLED(CONFIG_ARCH_HAS_LLEXT_ET_DYN) && ldr->hdr.e_type == ET_DYN;
+	return IS_ENABLED(CONFIG_ARCH_HAS_LLEXT_ET_DYN_SECTIONS) && ldr->hdr.e_type == ET_DYN &&
+	       !llext_has_et_dyn_image(ext);
 }
 
 /* Loaded address of a VMA in a sectioned ET_DYN file, NULL if not loaded */
@@ -97,7 +109,7 @@ static inline uintptr_t llext_get_reloc_instruction_location(struct llext_loader
 		return (uintptr_t)llext_lookup_vma(ext, rela->r_offset);
 	}
 
-	if (llext_is_sectioned_et_dyn(ldr)) {
+	if (llext_is_sectioned_et_dyn(ldr, ext)) {
 		return (uintptr_t)llext_sect_vma_to_addr(ldr, ext, rela->r_offset);
 	}
 

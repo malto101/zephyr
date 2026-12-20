@@ -525,7 +525,8 @@ static int llext_map_sections(struct llext_loader *ldr, struct llext *ext,
 		}
 
 		/* A pre-located file may still leave some sections unplaced */
-		ldr->sect_map[i].pre_located = ldr_parm->pre_located && !LLEXT_ET_DYN_IMAGE &&
+		ldr->sect_map[i].pre_located = ldr_parm->pre_located &&
+					       !llext_et_dyn_as_image(ldr_parm) &&
 					       shdr->sh_addr != 0U;
 
 		if (region->sh_type == SHT_NULL) {
