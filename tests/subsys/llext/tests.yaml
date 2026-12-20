@@ -65,6 +65,8 @@ tests:
       - CONFIG_LLEXT_STORAGE_WRITABLE=n
       - CONFIG_LLEXT_RODATA_NO_RELOC=y
       - CONFIG_LLEXT_HEAP_MEMBLK=y
+      # An ET_DYN image is aligned to its most aligned section
+      - arch:xtensa:CONFIG_LLEXT_HEAP_MEMBLK_BLOCK_SIZE=512
   llext.readonly_mpu:
     arch_allow:
       - arm # Currently not supported on RISC-V
@@ -212,6 +214,8 @@ tests:
     extra_configs:
       - CONFIG_LLEXT_STORAGE_WRITABLE=y
       - CONFIG_LLEXT_HEAP_MEMBLK=y
+      # An ET_DYN image is aligned to its most aligned section
+      - arch:xtensa:CONFIG_LLEXT_HEAP_MEMBLK_BLOCK_SIZE=512
   llext.writable_relocatable:
     arch_allow:
       - arm
