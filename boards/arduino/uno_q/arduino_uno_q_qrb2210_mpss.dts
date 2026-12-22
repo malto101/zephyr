@@ -1,0 +1,56 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/dts-v1/;
+
+#include <hexagon/qcom/qrb2210_mpss.dtsi>
+
+/*
+ * The host loads a single image into the 105 MiB MPSS carveout at
+ * 0x4ab00000. HVM (4 MiB) sits at the first 4 MiB boundary, then Zephyr
+ * (16 MiB), then the RAM console.
+ */
+
+/ {
+	model = "Arduino UNO Q MPSS";
+	compatible = "arduino,uno-q-mpss", "qcom,qrb2210";
+
+	chosen {
+		zephyr,sram = &sram0;
+		zephyr,flash = &sram0;
+		zephyr,ram-console = &ram_console;
+		zephyr,console = &rpmsg_console;
+	};
+
+	/* /dev/rpmsg/<remoteproc edge>/rpmsg-raw on the host */
+	rpmsg_console: rpmsg-console {
+		compatible = "rpmsg-uart";
+		ipc = <&glink_apss>;
+		ept-name = "rpmsg-raw";
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		hvm_kernel: hvm-kernel@4ac00000 {
+			reg = <0x4ac00000 DT_SIZE_M(4)>;
+		};
+
+		ram_console: memory@4c000000 {
+			compatible = "zephyr,memory-region";
+			reg = <0x4c000000 DT_SIZE_K(64)>;
+			zephyr,memory-region = "RAM_CONSOLE";
+		};
+	};
+
+	sram0: memory@4b000000 {
+		device_type = "memory";
+		compatible = "mmio-sram";
+		reg = <0x4b000000 DT_SIZE_M(16)>;
+	};
+};

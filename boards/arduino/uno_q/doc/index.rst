@@ -14,6 +14,7 @@ Target                            Core
 ================================  ============================================
 ``arduino_uno_q/stm32u585xx``     STM32U585 microcontroller
 ``arduino_uno_q/qrb2210/adsp``    Hexagon v66 audio DSP (LPASS) of the QRB2210
+``arduino_uno_q/qrb2210/mpss``    Hexagon v67 modem DSP (MPSS) of the QRB2210
 ================================  ============================================
 
 Hardware
@@ -132,3 +133,38 @@ in user including the display manager::
 device such as ``/dev/rpmsg0``::
 
    cat /dev/rpmsg0
+
+QRB2210 modem DSP
+*****************
+
+The ``arduino_uno_q/qrb2210/mpss`` target runs Zephyr on the Hexagon v67 modem
+DSP the same way, with the features of the audio DSP target. The stock modem
+DSP firmware also runs the WLAN firmware, so Wi-Fi is down while Zephyr runs
+there. Loading the stock firmware again brings it back.
+
+The host reserves a 105 MiB carveout at 0x4ab00000. HVM (4 MiB) starts at
+0x4ac00000, Zephyr (16 MiB) at 0x4b000000 and the RAM console at 0x4c000000.
+
+The doorbells from the host are L2VIC lines 336 and 338. HVM's loadlinux must
+hand at least the first 371 interrupts to the guest (``TOTAL_INTS``). The QDSP6SS
+private registers of the modem DSP start on the 1 MiB page after the public
+ones, so HVM must map the page holding the private base for its L2VIC and
+timer accesses. Build loadlinux with ``H2K_LOAD_ADDR=0x4ac00000``,
+``LINUX_LINK_ADDR=0x4b000000`` and ``ARCHV=67``.
+
+.. zephyr-app-commands::
+   :zephyr-app: samples/hello_world
+   :board: arduino_uno_q/qrb2210/mpss
+   :goals: build
+
+Sign the image for the modem and load it on the remoteproc whose ``name``
+reads ``modem``, usually ``remoteproc0``::
+
+   qtestsign.py -v6 modem -o zephyr-mpss.mbn build/zephyr/zephyr_hvm.elf
+   cp zephyr-mpss.mbn /lib/firmware/
+   echo stop > /sys/class/remoteproc/remoteproc0/state
+   echo zephyr-mpss.mbn > /sys/class/remoteproc/remoteproc0/firmware
+   echo start > /sys/class/remoteproc/remoteproc0/state
+
+Stopping the modem DSP waits a few seconds for a subsystem control service
+that Zephyr does not provide, then completes.

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# The host loads the ADSP image, there is no runner for it
-if(CONFIG_SOC_QRB2210_ADSP)
+# The host loads the DSP images, there is no runner for them
+if(CONFIG_SOC_QRB2210)
   return()
 endif()
 
