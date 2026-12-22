@@ -55,6 +55,9 @@ Kernel
 Boards
 ******
 
+* The Arduino UNO Q board gained a QRB2210 audio DSP target, so its STM32U585 target is now
+  ``arduino_uno_q/stm32u585xx``. The old ``arduino_uno_q`` name is a deprecated alias for it.
+
 * On the Nordic nRF54L and nRF71 Series SoCs, the push area that the Key Management Unit (KMU) of
   CRACEN uses to push keys is now reserved at the start of the SRAM by the ``kmu_push_area``
   devicetree node of the SoC. The ``zephyr,sram`` chosen node of the in-tree boards is now

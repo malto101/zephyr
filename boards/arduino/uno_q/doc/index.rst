@@ -53,7 +53,7 @@ Uno Q board:
 
    adb forward tcp:3333 tcp:3333 && adb shell arduino-debug
    # in a different shell
-   west build -b arduino_uno_q samples/basic/blinky
+   west build -b arduino_uno_q/stm32u585xx samples/basic/blinky
    west debug -r openocd
 
 Restoring the Arduino sketch loader
