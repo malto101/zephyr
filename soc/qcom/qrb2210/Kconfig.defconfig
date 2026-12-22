@@ -1,0 +1,23 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+if SOC_QRB2210
+
+config SYS_CLOCK_HW_CYCLES_PER_SEC
+	default $(dt_node_int_prop_int,/cpus/cpu@0,clock-frequency)
+
+# HVM hands L2VIC line n to the guest as vIRQ 32 + n, see HVM_IRQ_L2VIC()
+config NUM_IRQS
+	default 128
+
+config MBOX
+	default y if DT_HAS_QCOM_SMP2P_ENABLED
+
+config HWSPINLOCK
+	default y if DT_HAS_QCOM_SMEM_ENABLED
+
+# The host loads HVM and Zephyr as one image
+config HEXAGON_HVM_MERGED_IMAGE
+	default y
+
+endif # SOC_QRB2210

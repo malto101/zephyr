@@ -1,0 +1,14 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+config SOC_QRB2210
+	bool
+
+config SOC_QRB2210_ADSP
+	bool
+	select SOC_QRB2210
+	help
+	  Audio DSP (LPASS) of the QRB2210, a Hexagon v66.
+
+config SOC
+	default "qrb2210" if SOC_QRB2210
