@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# The host loads the ADSP image, there is no runner for it
+if(CONFIG_SOC_QRB2210_ADSP)
+  return()
+endif()
+
 board_runner_args(stm32cubeprogrammer "--erase" "--port=swd" "--reset-mode=hw")
 
 board_runner_args(openocd "--tcl-port=6666")

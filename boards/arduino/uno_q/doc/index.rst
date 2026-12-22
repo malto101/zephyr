@@ -7,7 +7,14 @@ The Arduino UNO Q is a development board featuring a Qualcomm QRB2210
 processor (Quad core ARM Cortex-A53) and an STM32U585 microcontroller.
 The board is designed around the Arduino form factor and is compatible
 with traditional Arduino shields and accessories.
-This port targets the STM32U585 microcontroller on the board.
+Zephyr runs on two targets of the board:
+
+================================  ============================================
+Target                            Core
+================================  ============================================
+``arduino_uno_q/stm32u585xx``     STM32U585 microcontroller
+``arduino_uno_q/qrb2210/adsp``    Hexagon v66 audio DSP (LPASS) of the QRB2210
+================================  ============================================
 
 Hardware
 ********
@@ -74,3 +81,54 @@ in standalone mode:
 .. code-block:: console
 
    arduino-cli burn-bootloader -b arduino:zephyr:unoq -P jlink
+
+QRB2210 audio DSP
+*****************
+
+The ``arduino_uno_q/qrb2210/adsp`` target runs Zephyr on the Hexagon v66 audio
+DSP as a guest of the Hexagon Virtual Machine (HVM). The application processors
+act as the host: they load the DSP image and start it. The steps below use the
+Debian image shipped with the board and its remoteproc driver.
+
+Supported features:
+
+- HVM timer and interrupts
+- Hexagon MMU, with uncached mappings for devices and SMEM
+- RAM console (64 KiB), which the host can read from a coredump
+- Mailbox over the QDSP6SS IPC register (``qcom,q6ss-ipc``) and hardware
+  spinlock (``qcom,hwspinlock``)
+- SMEM and SMP2P
+- Console over RPMsg (GLINK) to the host
+- Boot handshake with the host: ready and handover at boot, and an
+  acknowledgment when the host asks the DSP to stop
+
+The host reserves a 28 MiB carveout at 0x51a00000. HVM (4 MiB) starts at
+0x51c00000, Zephyr (16 MiB) at 0x52000000 and the RAM console at 0x53000000.
+HVM and Zephyr must start on a 4 MiB boundary.
+
+Build HVM's loadlinux with ``H2K_LOAD_ADDR=0x51c00000``,
+``LINUX_LINK_ADDR=0x52000000`` and ``ARCHV=66``, and point
+``HEXAGON_H2_LOADLINUX`` at it. The build then also writes
+``zephyr/zephyr_hvm.elf``, HVM and Zephyr merged into one image entering HVM.
+
+.. zephyr-app-commands::
+   :zephyr-app: samples/hello_world
+   :board: arduino_uno_q/qrb2210/adsp
+   :goals: build
+
+Sign the image as MBN v6 with ``qtestsign`` and load it under a new name
+rather than replacing the stock firmware. Stopping the ADSP waits for every
+user of the sound card to close it, so stop PipeWire first, for every logged
+in user including the display manager::
+
+   qtestsign.py -v6 adsp -o zephyr-adsp.mbn build/zephyr/zephyr_hvm.elf
+   cp zephyr-adsp.mbn /lib/firmware/
+   echo stop > /sys/class/remoteproc/remoteproc1/state
+   echo zephyr-adsp.mbn > /sys/class/remoteproc/remoteproc1/firmware
+   echo start > /sys/class/remoteproc/remoteproc1/state
+
+``remoteproc1`` is the one whose ``name`` reads ``adsp``. The console is the
+``rpmsg-raw`` GLINK channel to the host, which appears as an RPMsg character
+device such as ``/dev/rpmsg0``::
+
+   cat /dev/rpmsg0

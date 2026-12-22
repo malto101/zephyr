@@ -1,0 +1,19 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+if BOARD_ARDUINO_UNO_Q_QRB2210_ADSP
+
+# The log UART backend needs the RPMsg console, which is ready at
+# POST_KERNEL UART_RPMSG_INIT_PRIORITY.
+config LOG_CORE_INIT_PRIORITY
+	default 54
+
+# The RPMsg console sends output from a thread when the line is not complete
+config ZTEST_NO_YIELD
+	default n
+
+# The RPMsg console sends complete lines from the caller
+config LOG_PROCESS_THREAD_STACK_SIZE
+	default 1536
+
+endif # BOARD_ARDUINO_UNO_Q_QRB2210_ADSP
