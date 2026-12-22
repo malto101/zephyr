@@ -1,0 +1,50 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Modem DSP (MPSS) of the QRB2210 */
+
+#include <hexagon/qcom/qrb2210_dsp.dtsi>
+
+/ {
+	soc {
+		/*
+		 * TX bits 4 and 6 ring APPS for GLINK and SMP2P. RX 0 and 1 are
+		 * the APPS GLINK and SMP2P doorbells.
+		 */
+		ipc: mailbox@6108000 {
+			compatible = "qcom,q6ss-ipc";
+			reg = <0x06108000 0x4>;
+			interrupts = <HVM_IRQ_L2VIC(336) 0>, <HVM_IRQ_L2VIC(338) 0>;
+			#mbox-cells = <1>;
+		};
+	};
+};
+
+&cpu0 {
+	compatible = "qcom,hexagon-v67";
+};
+
+&hwspinlock {
+	/* The lock owner ID is the SMEM host ID plus one */
+	proc-id = <2>;
+};
+
+/* SMEM host ID of the MPSS */
+&smem {
+	qcom,local-host = <1>;
+};
+
+&smp2p_apss {
+	qcom,local-host = <1>;
+	qcom,tx-item = <435>;
+	qcom,rx-item = <428>;
+	mboxes = <&ipc 6>, <&ipc 1>;
+};
+
+&glink_apss {
+	qcom,local-host = <1>;
+	mboxes = <&ipc 4>, <&ipc 0>;
+};

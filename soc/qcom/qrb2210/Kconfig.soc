@@ -10,5 +10,11 @@ config SOC_QRB2210_ADSP
 	help
 	  Audio DSP (LPASS) of the QRB2210, a Hexagon v66.
 
+config SOC_QRB2210_MPSS
+	bool
+	select SOC_QRB2210
+	help
+	  Modem DSP (MPSS) of the QRB2210, a Hexagon v67.
+
 config SOC
 	default "qrb2210" if SOC_QRB2210

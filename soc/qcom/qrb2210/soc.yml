@@ -2,3 +2,4 @@ socs:
   - name: qrb2210
     cpuclusters:
       - name: adsp
+      - name: mpss
