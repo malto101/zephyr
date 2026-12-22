@@ -25,3 +25,11 @@ config MBOX_QCOM_RECHECK_US
 	  HVM can leave a mailbox interrupt pending until another interrupt
 	  arrives. Polling once shortly after each interrupt bounds that
 	  delay. 0 disables it.
+
+config MBOX_QCOM_Q6SS_IPC
+	bool "Qualcomm QDSP6SS IPC doorbells"
+	default y
+	depends on DT_HAS_QCOM_Q6SS_IPC_ENABLED
+	help
+	  Doorbells of a Hexagon subsystem without an IPCC. TX writes a bit
+	  of the QDSP6SS IPC register, RX takes one interrupt per doorbell.

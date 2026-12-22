@@ -1,0 +1,27 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Doorbells of a Qualcomm Hexagon subsystem without an IPCC.
+
+  reg is the QDSP6SS IPC register. Writing bit n raises interrupt n
+  towards the other processors, so the TX channel is the bit number.
+  Doorbells from the other processors arrive as one interrupt each, and
+  the RX channel is the index of its interrupt in interrupts.
+
+compatible: "qcom,q6ss-ipc"
+
+include: [base.yaml, mailbox-controller.yaml]
+
+properties:
+  reg:
+    required: true
+
+  interrupts:
+    required: true
+
+  "#mbox-cells":
+    const: 1
+
+mbox-cells:
+  - channel
