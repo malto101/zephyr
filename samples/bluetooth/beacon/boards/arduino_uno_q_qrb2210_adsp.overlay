@@ -1,0 +1,22 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * The controller is the WCN3988 on a host UART. The host relays H4
+ * packets between this GLINK channel and its HCI user channel.
+ */
+/ {
+	chosen {
+		zephyr,bt-hci = &bt_hci_glink;
+	};
+};
+
+&glink_apss {
+	bt_hci_glink: bt-hci {
+		compatible = "zephyr,bt-hci-ipc";
+		bt-hci-ipc-name = "bt-hci";
+	};
+};
