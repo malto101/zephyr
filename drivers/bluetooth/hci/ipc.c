@@ -504,6 +504,6 @@ static DEVICE_API(bt_hci, drv) = {
 	static const struct bt_hci_driver_config ipc_config_##inst = \
 		BT_DT_HCI_DRIVER_CONFIG_INST_GET(inst); \
 	DEVICE_DT_INST_DEFINE(inst, NULL, NULL, &ipc_data_##inst, &ipc_config_##inst, \
-			      POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEVICE, &drv)
+			      POST_KERNEL, CONFIG_BT_HCI_INIT_PRIORITY, &drv)
 
 DT_INST_FOREACH_STATUS_OKAY(IPC_DEVICE_INIT)
