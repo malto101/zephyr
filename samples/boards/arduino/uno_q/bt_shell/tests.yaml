@@ -1,0 +1,13 @@
+sample:
+  name: Shell over Bluetooth Classic SPP
+tests:
+  sample.boards.arduino.uno_q.bt_shell:
+    build_only: true
+    platform_allow:
+      - arduino_uno_q/qrb2210/mpss
+      - arduino_uno_q/qrb2210/adsp
+    integration_platforms:
+      - arduino_uno_q/qrb2210/mpss
+    tags:
+      - bluetooth
+      - shell
