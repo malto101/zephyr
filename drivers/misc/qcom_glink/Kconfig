@@ -20,6 +20,20 @@ config QCOM_GLINK_INIT_PRIORITY
 	  Must be higher than QCOM_SMEM_INIT_PRIORITY and lower than the
 	  priority of the endpoint users.
 
+config QCOM_GLINK_WORKQ_STACK_SIZE
+	int "Work queue stack size"
+	default 2048
+	help
+	  Stack of the thread that handles received commands and runs the
+	  endpoint receive callbacks.
+
+config QCOM_GLINK_WORKQ_PRIORITY
+	int "Work queue thread priority"
+	default -2
+	help
+	  Must not depend on the system workqueue: endpoint users may block
+	  it while waiting for a reply.
+
 config QCOM_GLINK_FIFO_SIZE
 	int "Transmit FIFO size"
 	default 16384

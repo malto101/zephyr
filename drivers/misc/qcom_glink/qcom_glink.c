@@ -598,6 +598,13 @@ static bool rx_done_isr(struct glink_data *data)
 	return true;
 }
 
+/*
+ * Endpoint users may block the system workqueue on a reply, as the
+ * Bluetooth host does during bt_enable(). The reply arrives here.
+ */
+static struct k_work_q glink_workq;
+static K_THREAD_STACK_DEFINE(glink_workq_stack, CONFIG_QCOM_GLINK_WORKQ_STACK_SIZE);
+
 static void glink_rx(const struct device *mbox, mbox_channel_id_t channel, void *user_data,
 		     struct mbox_msg *msg)
 {
@@ -612,7 +619,7 @@ static void glink_rx(const struct device *mbox, mbox_channel_id_t channel, void 
 	k_spin_unlock(&data->lock, key);
 
 	if (!done) {
-		k_work_submit(&data->work);
+		k_work_submit_to_queue(&glink_workq, &data->work);
 	}
 }
 
@@ -718,6 +725,18 @@ static int glink_get_tx_buffer_size(const struct device *dev, void *token)
 
 	return size != 0U ? (int)size : -ENOMEM;
 }
+
+static int glink_workq_init(void)
+{
+	const struct k_work_queue_config cfg = {.name = "glink"};
+
+	k_work_queue_start(&glink_workq, glink_workq_stack,
+			   K_THREAD_STACK_SIZEOF(glink_workq_stack),
+			   CONFIG_QCOM_GLINK_WORKQ_PRIORITY, &cfg);
+	return 0;
+}
+
+SYS_INIT(glink_workq_init, POST_KERNEL, 0);
 
 static int glink_init(const struct device *dev)
 {
