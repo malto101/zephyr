@@ -181,6 +181,15 @@ struct _thread_arch {
 	 */
 	uint8_t priv_stack[CONFIG_PRIVILEGED_STACK_SIZE] __aligned(ARCH_STACK_PTR_ALIGN);
 #endif
+#if defined(CONFIG_SMP) && defined(CONFIG_USERSPACE)
+	/*
+	 * The running CPU's GP block, saved on switch-in by
+	 * z_hexagon_arch_switch and reloaded by EVENT_ENTRY for user-mode
+	 * events. It must stay directly after priv_stack: entry reaches it
+	 * at r30 + 8, r30 being priv_stack_top - 8.
+	 */
+	uint32_t kernel_gp;
+#endif
 };
 
 typedef struct _thread_arch _thread_arch_t;

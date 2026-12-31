@@ -18,6 +18,18 @@ GEN_OFFSET_SYM(_thread_arch_t, framelimit);
 GEN_OFFSET_SYM(_thread_arch_t, user_framelimit);
 #endif
 #endif
+#if defined(CONFIG_SMP) && defined(CONFIG_USERSPACE)
+GEN_OFFSET_SYM(_thread_arch_t, kernel_gp);
+/*
+ * EVENT_ENTRY reloads kernel_gp from r30 + 8, r30 being priv_stack_top - 8.
+ * The asserts keep kernel_gp directly above priv_stack and the stack size a
+ * multiple of ARCH_STACK_PTR_ALIGN, so the anchor lands on it.
+ */
+BUILD_ASSERT(offsetof(_thread_arch_t, kernel_gp) ==
+	     offsetof(_thread_arch_t, priv_stack) + CONFIG_PRIVILEGED_STACK_SIZE);
+BUILD_ASSERT((CONFIG_PRIVILEGED_STACK_SIZE % ARCH_STACK_PTR_ALIGN) == 0,
+	     "CONFIG_PRIVILEGED_STACK_SIZE must be a multiple of ARCH_STACK_PTR_ALIGN");
+#endif
 
 GEN_OFFSET_SYM(_callee_saved_t, r16);
 GEN_OFFSET_SYM(_callee_saved_t, r18);

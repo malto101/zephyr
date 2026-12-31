@@ -1619,6 +1619,140 @@ ZTEST_USER(userspace, test_userspace_syscall_context)
 	check_syscall_context();
 }
 
+#if defined(CONFIG_HEXAGON)
+/**
+ * @brief Verify that event entry from user mode reloads GP on SMP.
+ *
+ * @ingroup kernel_memprotect_tests
+ *
+ * @details
+ * On SMP the kernel reads its per-CPU data through GP, which user mode
+ * can overwrite, so event entry must reload GP from the thread's TCB
+ * before its first gp-relative access. The case writes an unmapped
+ * value to GP, makes a system call and sleeps so a timer interrupt is
+ * delivered, then checks the kernel is still healthy and the thread
+ * still in user mode.
+ */
+ZTEST_USER(userspace, test_userspace_gp_reload)
+{
+	/* Neither a GP block nor mapped; the kernel must not trust GP. */
+	uint32_t bogus_gp = 0x20000000u;
+
+	__asm__ volatile("gp = %0" :: "r"(bogus_gp) : "memory");
+
+	/* A system call and a sleep: a timer interrupt is delivered. */
+	k_sleep(K_MSEC(1));
+
+	zassert_true(k_is_user_context(), "lost user context after sleep");
+}
+
+#if defined(CONFIG_SMP)
+/* More threads than CONFIG_MP_MAX_NUM_CPUS, so they change CPU. */
+#define GP_RELOAD_THREADS (CONFIG_MP_MAX_NUM_CPUS + 2)
+#define GP_RELOAD_ITERS 32
+
+static struct k_thread gp_reload_threads[GP_RELOAD_THREADS];
+K_THREAD_STACK_ARRAY_DEFINE(gp_reload_stacks, GP_RELOAD_THREADS, STACKSIZE);
+K_MUTEX_DEFINE(gp_reload_log_lock);
+
+/*
+ * k_sched_current_thread_query is __attribute_const__, so the compiler
+ * may cache its result; a raw trap0 with a memory clobber forces a real
+ * system call on every use.
+ */
+static inline k_tid_t gp_reload_current_thread(void)
+{
+	k_tid_t tid;
+
+	__asm__ volatile("r6 = #%[id]\n\t"
+			 "trap0(#0x1)\n\t"
+			 "%0 = r0"
+			 : "=r"(tid)
+			 : [id] "i"(K_SYSCALL_K_SCHED_CURRENT_THREAD_QUERY)
+			 : "r0", "r6", "memory");
+	return tid;
+}
+
+static void gp_reload_body(void *p1, void *p2, void *p3)
+{
+	k_tid_t self = (k_tid_t)p1;
+	unsigned int cpu_seen[CONFIG_MP_MAX_NUM_CPUS] = {0};
+	unsigned int i, c;
+
+	for (i = 0; i < GP_RELOAD_ITERS; i++) {
+		uintptr_t gp_val;
+
+		/* Neither a GP block nor mapped; the kernel must not
+		 * trust GP.
+		 */
+		__asm__ volatile("gp = %0" :: "r"(0x20000000u) : "memory");
+
+		/* A yield and a sleep give the kernel events to take and
+		 * move the thread between CPUs.
+		 */
+		k_yield();
+		k_sleep(K_MSEC(1));
+
+		/* The kernel must still know this thread. */
+		zassert_true(gp_reload_current_thread() == self,
+			     "kernel lost the thread identity");
+
+		/* Event entry leaves this CPU's GP block in GP; count the
+		 * CPUs seen, so the log shows the threads migrated.
+		 */
+		__asm__ volatile("%0 = gp" : "=r"(gp_val));
+		for (c = 0; c < CONFIG_MP_MAX_NUM_CPUS; c++) {
+			if (gp_val == (uintptr_t)&z_hexagon_gp_blocks[c]) {
+				cpu_seen[c]++;
+				break;
+			}
+		}
+	}
+
+	/* Concurrent printks interleave on the console; one lock holds
+	 * the line together.
+	 */
+	k_mutex_lock(&gp_reload_log_lock, K_FOREVER);
+	printk("gp_reload: thread %u", (unsigned int)(uintptr_t)p2);
+	for (c = 0; c < CONFIG_MP_MAX_NUM_CPUS; c++) {
+		printk(" cpu%u=%u", c, cpu_seen[c]);
+	}
+	printk("\n");
+	k_mutex_unlock(&gp_reload_log_lock);
+}
+
+/**
+ * @brief Verify the GP reload keeps thread identity across CPUs.
+ *
+ * @ingroup kernel_memprotect_tests
+ *
+ * @details
+ * More user threads than CPUs each overwrite GP, make system calls and
+ * sleep, and check the kernel still knows them as the same thread. Each
+ * prints the CPUs it ran on, so the log shows they really migrated.
+ */
+ZTEST(userspace, test_userspace_gp_reload_smp)
+{
+	unsigned int i;
+
+	/* The children inherit this grant at creation. */
+	k_object_access_grant(&gp_reload_log_lock, k_current_get());
+
+	for (i = 0; i < GP_RELOAD_THREADS; i++) {
+		k_thread_create(&gp_reload_threads[i], gp_reload_stacks[i],
+				STACKSIZE, gp_reload_body,
+				(void *)&gp_reload_threads[i],
+				(void *)(uintptr_t)i, NULL, -1,
+				K_USER | K_INHERIT_PERMS, K_NO_WAIT);
+	}
+
+	for (i = 0; i < GP_RELOAD_THREADS; i++) {
+		k_thread_join(&gp_reload_threads[i], K_FOREVER);
+	}
+}
+#endif /* CONFIG_SMP */
+#endif /* CONFIG_HEXAGON */
+
 #if defined(CONFIG_RISCV)
 void z_impl_exception_in_syscall(void)
 {
