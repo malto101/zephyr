@@ -262,6 +262,23 @@ GDATA(_kernel)
 	r0 = usr
 	memw(r29+#EVENT_CTX_USR) = r0
 
+#if defined(CONFIG_SMP) && defined(CONFIG_USERSPACE)
+	/*
+	 * User mode can write GP; reload it from the TCB before the first
+	 * gp-relative access. The monitor puts priv_stack_top in r29 on
+	 * events from user mode, and kernel_gp sits directly above
+	 * priv_stack, so the saved GP is at r30 + 8.
+	 */
+	r0 = memw(r29+#EVENT_CTX_GSR)
+	{
+		p0 = tstbit(r0, #31)
+		if (!p0.new) jump:t 7f
+	}
+	r0 = memw(r30+#8)
+	gp = r0
+7:
+#endif
+
 #ifdef CONFIG_HW_STACK_PROTECTION
 #ifdef CONFIG_USERSPACE
 	/* From user mode: switch to the privileged stack's FRAMELIMIT. */

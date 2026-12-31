@@ -29,6 +29,10 @@
 #define _thread_offset_to_framelimit \
 	(___thread_t_arch_OFFSET + ___thread_arch_t_framelimit_OFFSET)
 #endif
+#if defined(CONFIG_SMP) && defined(CONFIG_USERSPACE)
+#define _thread_offset_to_kernel_gp \
+	(___thread_t_arch_OFFSET + ___thread_arch_t_kernel_gp_OFFSET)
+#endif
 
 #ifdef CONFIG_HEXAGON_HVX
 #define _hvx_context_offset_to_v     __struct__hvx_context_v_OFFSET

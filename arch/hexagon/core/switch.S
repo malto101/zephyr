@@ -86,6 +86,18 @@ SECTION_FUNC(TEXT, z_hexagon_arch_switch)
 
 	memw(r1) = r3
 
+#if defined(CONFIG_SMP) && defined(CONFIG_USERSPACE)
+	/*
+	 * Record this CPU's GP for the incoming thread; user mode can
+	 * overwrite GP, so event entry reloads it from the TCB. The offset
+	 * is past a memory immediate's range and GP is not a store source,
+	 * so form the address in r3 and move GP to r4.
+	 */
+	r3 = add(r0, #_thread_offset_to_kernel_gp)
+	r4 = gp
+	memw(r3) = r4
+#endif
+
 #ifdef CONFIG_HW_STACK_PROTECTION
 	{
 		r3 = memub(r0+#_thread_offset_to_arch_flags)
