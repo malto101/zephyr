@@ -47,7 +47,6 @@ void z_hexagon_event_handler(unsigned int event_num, struct event_context *ctx)
 	 * saves all volatile state.
 	 */
 	if (event_num == HEXAGON_EVENT_TRAP0) {
-		hexagon_vm_setie(VM_INT_ENABLE);
 #ifdef CONFIG_USERSPACE
 		/*
 		 * Mark this thread's trap0 handling in flight, so a nested
@@ -57,6 +56,7 @@ void z_hexagon_event_handler(unsigned int event_num, struct event_context *ctx)
 		 */
 		_current->arch.trap0_active = 1;
 #endif
+		hexagon_vm_setie(VM_INT_ENABLE);
 	}
 
 	switch (event_num) {
@@ -85,13 +85,6 @@ void z_hexagon_event_handler(unsigned int event_num, struct event_context *ctx)
 		break;
 	}
 
-#ifdef CONFIG_USERSPACE
-	if (event_num == HEXAGON_EVENT_TRAP0) {
-		/* This thread's own trap0 handling has finished normally. */
-		_current->arch.trap0_active = 0;
-	}
-#endif
-
 	/*
 	 * Disable interrupts before returning to the EVENT_EXIT assembly
 	 * path.  EVENT_EXIT expects IE=0 for the preemption check and
@@ -101,6 +94,13 @@ void z_hexagon_event_handler(unsigned int event_num, struct event_context *ctx)
 	if (event_num != HEXAGON_EVENT_INTERRUPT) {
 		hexagon_vm_setie(VM_INT_DISABLE);
 	}
+
+#ifdef CONFIG_USERSPACE
+	if (event_num == HEXAGON_EVENT_TRAP0) {
+		/* This thread's own trap0 handling has finished normally. */
+		_current->arch.trap0_active = 0;
+	}
+#endif
 }
 
 #ifdef CONFIG_HW_STACK_PROTECTION
